@@ -202,7 +202,13 @@ pub struct ChatRequest {
     /// 最大输出 tokens；为 None 时字段完全不进请求体（由服务商决定默认上限）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
-    pub temperature: f32,
+    /// OpenAI 原生推理模型（o1/o3/o4/gpt-5）要求用该字段限制输出长度，
+    /// 且不接受 `max_tokens`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_completion_tokens: Option<u32>,
+    /// 为 None 时不发送该字段（OpenAI 原生推理模型只接受默认温度）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
     pub stream: bool,
     /// 是否启用思考模式（需要模型支持）
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -235,14 +241,18 @@ pub struct ChatChunk {
     pub choices: Vec<ChatChunkChoice>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct ChatChunkChoice {
+    /// 少数网关的结束帧只带 `finish_reason`，没有 `delta`；按空增量处理，
+    /// 否则整帧反序列化失败，截断原因（如 `length`）会被静默丢掉。
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub delta: ChatDelta,
     #[allow(dead_code)]
+    #[serde(default)]
     pub finish_reason: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct ChatDelta {
     pub content: Option<String>,
     /// 思考内容（部分 API 如 DeepSeek 使用此字段返回思考过程）
@@ -251,6 +261,15 @@ pub struct ChatDelta {
     /// 工具调用增量（OpenAI / DeepSeek 均为按 index 分片追加）
     #[serde(default)]
     pub tool_calls: Option<Vec<RawToolCallDelta>>,
+}
+
+/// 反序列化缺失或 `null` 的字段时回退到类型默认值
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// 原始工具调用增量

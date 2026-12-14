@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { register } from "@tauri-apps/plugin-global-shortcut";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
-import { emptyGenerationState, getLastLocalStreamId, useChatStore } from "./stores/chatStore";
+import { emptyGenerationState, useChatStore } from "./stores/chatStore";
 import { useUiStore } from "./stores/uiStore";
 import {
   PLATFORM_EVENT,
@@ -221,15 +221,17 @@ function App() {
            * 这次广播由后端在本轮落库之后发出，因此载荷里的 id 一定已经存在；
            * 其它窗口（含悬浮窗）的生成仍通过回读同步。
            */
-          if (stream_id && stream_id === getLastLocalStreamId()) {
-            adoptLocalMessageIds(event.payload);
-            return;
-          }
+          // 按 stream_id 认领本窗口任意一轮乐观消息（可能已有下一轮在跑，
+          // 不能只比较"最近一次 stream_id"），认领成功就无需整表回读。
+          const adopted = stream_id
+            ? adoptLocalMessageIds(event.payload)
+            : false;
+          if (adopted) return;
           refreshCurrentSession();
         }),
         // 监听会话删除事件（确保主窗口状态同步）
         listen<string>("session-deleted", (event) => {
-          const { currentSessionId, loadSessions } = useChatStore.getState();
+          const { currentSessionId, refreshCurrentSession } = useChatStore.getState();
           if (event.payload === currentSessionId) {
             useChatStore.setState({
               currentSessionId: null,
@@ -240,7 +242,9 @@ function App() {
               // 必须一起复位，否则会以孤儿卡片的形式出现在下一个会话里
               ...emptyGenerationState(),
             });
-            loadSessions();
+            // 和本地 deleteSession 一样重新挑选一个会话：
+            // 只清空 currentSessionId 会让主区永久停在"正在准备今日会话..."。
+            void refreshCurrentSession();
           }
         }),
         // 后端运行期提示（截图失败、能力降级等）：作为一次性 toast 展示，

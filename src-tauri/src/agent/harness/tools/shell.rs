@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::BufReader;
 
 use crate::agent::harness::command_guard::{CheckedCommand, CommandGuard};
 use crate::agent::harness::traits::{
@@ -351,7 +351,7 @@ fn parse_arg_list(value: Option<&Value>, field: &str) -> Result<Vec<String>> {
 /// 这里用负 PID 一次性回收整组。
 ///
 /// Windows 没有等价的进程组语义（需要 Job Object，未接入），维持原有
-/// `start_kill`：至少保证直接子进程不会泄漏。
+/// `taskkill /T` 回收整棵进程树，再以 `start_kill` 兜底。
 fn kill_child_tree(child: &mut tokio::process::Child) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
@@ -359,6 +359,27 @@ fn kill_child_tree(child: &mut tokio::process::Child) {
         // 失败（进程已退出等）无副作用，继续走 start_kill 兜底。
         unsafe {
             libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        use std::os::windows::process::CommandExt;
+        // Use the trusted Windows system directory, not PATH/current workspace:
+        // a project could contain a malicious taskkill.exe and run on timeout.
+        let system_root = std::env::var_os("SystemRoot");
+        if let Some(exe) = system_root
+            .map(std::path::PathBuf::from)
+            .map(|root| root.join("System32").join("taskkill.exe"))
+            .filter(|exe| exe.is_file())
+        {
+            let mut killer = std::process::Command::new(exe);
+            killer
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            // CREATE_NO_WINDOW：不要在超时清理时闪出控制台窗口
+            killer.creation_flags(0x0800_0000);
+            let _ = killer.status();
         }
     }
     let _ = child.start_kill();
@@ -479,6 +500,43 @@ async fn run_step(
     Ok((body, outcome, stdout_truncated || stderr_truncated))
 }
 
+/// 单行读取的内存上限
+///
+/// `read_until(b'\n')` 会把一整行先全部读进内存：一个没有换行的巨型输出
+/// （压缩后的 JSON、二进制日志）能把进程内存撑爆。这里按块读取，单行超过
+/// 上限就切成多个片段交给后续处理（内容仍保留，只是不再按"一行"看待）。
+const MAX_LINE_BYTES: usize = 64 * 1024;
+
+/// 有界逐行读取：返回本次读到的字节数，0 表示 EOF
+async fn read_bounded_line<R>(
+    reader: &mut BufReader<R>,
+    out: &mut Vec<u8>,
+) -> std::io::Result<usize>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncBufReadExt;
+    out.clear();
+    loop {
+        if out.len() >= MAX_LINE_BYTES {
+            return Ok(out.len());
+        }
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(out.len());
+        }
+        let newline = available.iter().position(|&b| b == b'\n');
+        let chunk_len = newline.map(|pos| pos + 1).unwrap_or(available.len());
+        let room = MAX_LINE_BYTES - out.len();
+        let take = chunk_len.min(room);
+        out.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if take < chunk_len || newline.is_some() {
+            return Ok(out.len());
+        }
+    }
+}
+
 /// 逐行读取某个管道：既进增量缓冲，也发增量事件
 fn spawn_reader<R>(
     pipe: Option<R>,
@@ -493,8 +551,7 @@ where
         let mut reader = BufReader::new(pipe);
         let mut buf: Vec<u8> = Vec::with_capacity(4096);
         loop {
-            buf.clear();
-            match reader.read_until(b'\n', &mut buf).await {
+            match read_bounded_line(&mut reader, &mut buf).await {
                 Ok(0) => break,
                 Ok(_) => {}
                 // 管道被关闭（例如子进程被杀）：已经读到的内容照常保留

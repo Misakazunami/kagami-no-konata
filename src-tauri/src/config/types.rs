@@ -934,6 +934,47 @@ pub struct ToolConfig {
     pub mcp: McpConfig,
 }
 
+/// 将配置中的网页域名归一化为 ASCII/小写裸域名。
+/// URL、端口、路径、通配符、IP 字面量及 localhost 都不属于域名白名单项。
+pub fn normalize_web_domain(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty()
+        || raw.contains(['/', '?', '#', '@', '*', ':', '\\'])
+        || raw.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(&format!("https://{raw}")).ok()?;
+    if parsed.port().is_some()
+        || parsed.path() != "/"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.parse::<std::net::IpAddr>().is_ok()
+        || !host.contains('.')
+        || host.len() > 253
+    {
+        return None;
+    }
+    if host.split('.').any(|label| {
+        label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }) {
+        return None;
+    }
+    Some(host)
+}
+
 /// 联网检索配置
 ///
 /// 为什么默认关闭：这是唯一会把**用户的问题文本**主动发给第三方的能力，
@@ -1248,6 +1289,16 @@ impl ToolConfig {
             seen_paths.push(path);
         }
 
+        let mut seen_web_domains = HashSet::new();
+        for raw in &self.web_domain_allowlist {
+            let domain = normalize_web_domain(raw).ok_or_else(|| {
+                format!("网页域名白名单项「{}」无效：只允许裸域名，不允许 URL、IP、localhost、通配符或端口", raw)
+            })?;
+            if !seen_web_domains.insert(domain) {
+                return Err(format!("网页域名白名单包含重复项：{}", raw));
+            }
+        }
+
         // MCP 服务器：id 会拼进工具名（`mcp:<id>:<tool>`），必须非空、唯一、
         // 且不含冒号等分隔符；重复 id 会让后者的工具在注册表里静默丢失
         let mut seen_mcp_ids: HashSet<&str> = HashSet::new();
@@ -1342,6 +1393,38 @@ impl ToolConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_domain_allowlist_accepts_only_normalized_bare_domains() {
+        assert_eq!(
+            normalize_web_domain(" Example.COM "),
+            Some("example.com".into())
+        );
+        assert_eq!(normalize_web_domain("https://example.com:443/a?q=1"), None);
+        assert_eq!(normalize_web_domain("example.com:443"), None);
+        assert_eq!(normalize_web_domain("*.example.com"), None);
+        assert_eq!(normalize_web_domain("127.0.0.1"), None);
+        assert_eq!(normalize_web_domain("localhost"), None);
+        assert_eq!(normalize_web_domain("a..example.com"), None);
+        assert_eq!(normalize_web_domain("-bad.example.com"), None);
+        assert_eq!(
+            normalize_web_domain("例子.测试"),
+            Some("xn--fsqu00a.xn--0zwm56d".into())
+        );
+    }
+
+    #[test]
+    fn validate_guards_web_domain_allowlist_and_duplicates() {
+        let mut cfg = ToolConfig {
+            web_domain_allowlist: vec!["example.com".into(), "EXAMPLE.COM".into()],
+            ..Default::default()
+        };
+        assert!(cfg.validate().unwrap_err().contains("重复"));
+        cfg.web_domain_allowlist = vec!["https://example.com/path".into()];
+        assert!(cfg.validate().unwrap_err().contains("裸域名"));
+        cfg.web_domain_allowlist = vec!["docs.example.com".into()];
+        assert!(cfg.validate().is_ok());
+    }
 
     fn provider(name: &str, url: &str) -> LlmProvider {
         LlmProvider::new(name, url, "sk-test")

@@ -83,7 +83,9 @@ export function TaskStatusBar() {
     invoke<WorkspaceView[]>("list_workspaces")
       .then(setWorkspaces)
       .catch((e) => console.error("Failed to load workspaces:", e));
-  }, [isTask]);
+    // 同一会话类型内新建任务（task → task）时 isTask 不变，
+    // 但新建任务可能刚添加了自定义工作区，必须随会话/绑定工作区变化重新拉取。
+  }, [isTask, currentSessionId, session?.workspace_id]);
 
   // 换会话 / 开始生成时收起弹层与确认弹窗：它们描述的是"上一轮/上一个会话"的状态
   useEffect(() => {

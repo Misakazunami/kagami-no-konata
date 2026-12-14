@@ -9,591 +9,280 @@
 </p>
 
 <p align="center">
-  <a href="https://v2.tauri.app/"><img src="https://img.shields.io/badge/Tauri-v2-24C8DB?logo=tauri&logoColor=white" alt="Tauri v2" /></a>
-  <a href="https://react.dev/"><img src="https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=white" alt="React 19" /></a>
-  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2021-000000?logo=rust&logoColor=white" alt="Rust" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="MIT License" /></a>
+  <a href="https://github.com/Misakazunami/kagami-no-konata">GitHub 仓库</a> ·
+  <a href="https://github.com/Misakazunami/kagami-no-konata/issues">问题反馈</a> ·
+  <a href="docs/linux.md">Linux 支持说明</a> ·
+  <a href="LICENSE">MIT License</a>
 </p>
 
-<p align="center">本地优先的桌面 AI 伴侣：角色扮演对话、长期记忆、可审批的工具执行，以及一只住在悬浮窗里的桌宠。</p>
+<p align="center">面向桌面的本地优先 AI 伴侣：与可配置人格对话、管理长期记忆，并在授权下使用文件、网络和桌面工具；还可以把 Live2D 桌宠放在悬浮窗中。</p>
 
-> 当前版本 `0.1.0-beta.1`，处于 Beta 阶段，配置项与交互仍可能调整。
+> 当前版本：`0.1.0-beta.1`。项目仍处于 Beta 阶段；升级前请备份重要数据，界面和配置可能随版本调整。
 
 ---
 
 ## 目录
 
-- [功能特性](#-功能特性)
-- [技术栈](#-技术栈)
-- [快速开始](#-快速开始)
-  - [环境要求](#环境要求)
-  - [安装步骤](#安装步骤)
-  - [Windows 构建](#windows-构建)
-  - [首次启动](#首次启动)
-- [配置说明](#-配置说明)
-  - [API 与模型配置](#api-与模型配置)
-  - [人格配置](#人格配置)
-  - [记忆配置](#记忆配置)
-  - [工具与安全配置](#工具与安全配置)
-  - [界面与窗口显示](#界面与窗口显示)
-- [内置工具清单](#-内置工具清单)
-- [权限模型与安全边界](#-权限模型与安全边界)
-- [项目结构](#-项目结构)
-- [开发指南](#-开发指南)
-- [贡献指南](#-贡献指南)
-- [数据与隐私](#-数据与隐私)
-- [许可证](#-许可证)
-- [致谢](#-致谢)
+- [这是什么](#这是什么)
+- [主要功能](#主要功能)
+- [平台状态](#平台状态)
+- [安装与运行](#安装与运行)
+- [首次配置](#首次配置)
+- [会话和权限](#会话和权限)
+- [联网读取网页](#联网读取网页)
+- [可选搜索与 MCP](#可选搜索与-mcp)
+- [内置工具](#内置工具)
+- [数据、隐私与安全边界](#数据隐私与安全边界)
+- [开发与验证](#开发与验证)
+- [项目结构](#项目结构)
+- [许可证与资源说明](#许可证与资源说明)
 
 ---
 
-## ✨ 功能特性
+## 这是什么
 
-### 🎭 角色扮演系统
-- 内置与自定义 YAML 人格配置，同 ID 时磁盘文件覆盖内置人格
-- 变量插值（如 `{user_nickname}`）
-- 人设注入与热重载：保存 / 删除 / 导入人格后立即生效
-- 多人格切换；普通会话与任务会话共用同一人格
-- 每个角色可定义侧栏短名、UI 头像与「戳一戳」台词
+Kagami no Konata 是一款使用 Tauri 桌面壳、React 界面与 Rust 后端的 AI 伴侣应用。它通过用户配置的 OpenAI 兼容模型端点生成对话，支持自定义 YAML 人格、长期记忆、多个模型提供商、任务计划和经审批的工具调用。
 
-### 🧠 长期记忆
-- 四种记忆类型：事实 / 偏好 / 经历 / 情绪
-- 向量检索，打分公式 `相似度 × 0.7 + 重要性 × 0.3`
-- 回复结束后异步提取事实与偏好，按 `新增 / 更新 / 跳过` 去重合并
-- 跨会话持久化；每轮最多注入 5 条（可配置）
-- 历史遗留的无向量记忆按重要性兜底参与排序，不会变成「看得见却检索不到」的数据
+- **本地优先，而非完全离线**：聊天记录、配置、人格和工作区数据保存在本机；模型请求仍会发送到你配置的服务端点。
+- **可选桌面能力**：主窗口提供聊天和设置；Live2D 桌宠运行在单独的悬浮窗中。
+- **Beta 软件**：当前版本为 `0.1.0-beta.1`。使用前请阅读权限、备份和平台限制说明。
 
-### 🛠 工具执行
-- **26 个内置工具**（见 [内置工具清单](#-内置工具清单)），覆盖文件读写、内容检索、命令执行、桌面控制、网页抓取、记忆与人格查询等
-- 三档权限模式（只读 / 标准 / 完全），并按会话类型自动决定工具集与轮数预算
-- 多工作区沙箱隔离：路径只能落在许可的根目录内，防 `..` 与符号链接逃逸
-- 命令不经 shell 执行，敏感程序与「代执行」参数硬拦截（用户白名单也无法放行）
-- 同一轮内的多个只读调用并行执行，只消耗一轮工具预算
-- 写操作逐次审批，写前自动快照，可随时回滚；删除默认进系统回收站
-- 工具输出以「不可信数据」标记回灌模型，削弱提示注入的影响
+## 主要功能
 
-### 🖥 屏幕感知与桌面操作
-- 原生（Windows / X11）任务 Work（完全模式）下进入「OS 接管」：每轮自动把当前显示器截图放进上下文，模型不需要自己截图
-- `os_control` 支持鼠标点击 / 双击、键盘输入、组合键、把窗口切到前台（窗口激活目前仅 Windows；Wayland EIS 下仅输入、不可激活窗口）
-- 截图优先跟随鼠标所在显示器（取不到时退回主屏），缩放比与屏幕原点统一换算，多显示器与 DPI 缩放下落点仍然准确
-- 截图缩放后以 JPEG 下发，长边上限与质量可配置；每轮只保留最新一张，旧截图从上下文清理
-- 只有原生 `os_control` 可见时才自动截屏；Wayland 下截图始终按需：只读截图由 `look_at_screen` 触发，EIS 输入也不会自动采集屏幕。普通聊天、任务 Plan 与悬浮窗都不会采集屏幕
+### 对话与人格
 
-### 🗂 任务模式
-- 会话分「聊天」与「任务」两类；任务会话再分 Plan（规划）与 Work（执行）
-- 计划面板：模型提交计划并逐项更新状态，用户可直接编辑与勾选
-- 工作笔记：模型把跨轮结论记下来，过时结论可删除
-- 文件改动面板：按生成批次查看快照、一键回滚，并附带任务报告
-- 会话级 AUTO（仅任务会话可开）：跳过审批弹窗（包括原生桌面操作；Wayland EIS 输入永不跳过），硬性安全边界仍然生效；请只在信任当前会话时开启
+- 使用内置或自定义 YAML 人格进行对话；保存、导入或删除人格后会重新加载。
+- 支持变量插值，例如 `{user_nickname}`。
+- 会话可选提供商和模型；配置了子模型时，可按会话模式路由主模型与子模型。
+- 支持消息编辑、重试、回退、会话导出，以及较长对话的摘要压缩。
 
-### 🤖 多智能体与模型路由
-- 斜杠指令 / 正则 / 关键词三级加兜底的四级意图流水线
-- 工具型智能体的输出会以当前人设的语气转述，且提示词不写死任何角色名
-- 只读子代理：把「分别看看 A/B/C 再汇总」的调查任务并行分发（每轮最多 2 个）
-- 多提供商管理；会话级模型选择（跟随全局 / 手动指定 / 自动路由）
-- 自动路由支持主模型与子模型池，子代理在池上轮转
-- 深度思考开关按模型能力探测，支持显式声明覆盖
+### 长期记忆与任务
 
-### 🔌 MCP 外部工具
-- 通过 stdio JSON-RPC 连接用户显式启用并标记为可信的 MCP 服务器
-- 外部工具以 `mcp:<服务器>:<工具>` 命名并入工具表，权限按声明映射
-- 取消信任立即失效并结束对应子进程
+- 可启用向量检索与自动记忆提取；是否可用取决于配置的模型服务是否支持 Embedding。
+- 任务会话包含 Plan 与 Work 阶段，提供计划面板、工作笔记和文件变更面板。
+- 只读子代理可以并行调查多个子目标，再整理结果。
+- 任务 AUTO 可跳过部分工具审批。开启它代表接受更高操作风险，详情见[会话和权限](#会话和权限)。
 
-### 💬 对话管理
-- 任意消息的回退、重试与编辑（回退时可一并撤销文件改动）
-- 单条 / 整会话一键复制（Markdown）
-- 右侧消息时间轴快速跳转
-- 会话自动命名、超长上下文摘要压缩、token 与耗时统计
+### 工具与桌面
 
-### 🪟 界面与自适应布局
-- 会话侧栏可一键收起 / 展开，偏好写入配置并在下次启动时恢复
-- 窗口变窄（≤ 699px）时侧栏自动隐藏、按需唤出为覆盖层，不再靠挤压正文换取空间
-- 三档显示密度（紧凑 / 标准 / 宽松）：侧栏宽度、正文留白、版心与面板高度预算随视口切换
-- 宽屏下正文按版心居中（约 64–72rem），全屏时行宽不会拉成一条长带
-- 顶部状态栏、底部计划 / 笔记 / 改动面板都有高度预算，矮窗口里优先保证消息区可用
+- 内置文件读取、文件修改、命令执行、网页读取、记忆、人设和桌面控制等工具。
+- 写入、命令、网络和桌面控制等操作按工具类型受审批、模式和会话类型限制。
+- Live2D 悬浮窗支持独立显示、时钟与轻量互动；悬浮窗聊天本身不调用 Agent 工具。
+- 项目也支持连接用户显式配置并信任的 MCP 服务器。外部服务器是独立程序，信任前应检查其来源和行为。
 
-### 🐱 桌面宠物
-- 透明置顶悬浮窗，Live2D 渲染（眼神跟随、底部对齐）
-- 时钟与「戳一戳」互动（一次性反应，不写入聊天记录）
-- 悬浮窗内可直接对话，与主窗口状态实时同步
+## 平台状态
 
-### 🪟 双窗口与桌面集成
-- **主窗口**（900×680，可缩放，最小 600×400）：完整聊天与设置界面
-- **悬浮窗**（220×340）：透明无边框、置顶、跳过任务栏
-- 系统托盘菜单（打开主窗口 / 打开悬浮窗 / 设置 / 退出）
-- 全局快捷键 `Ctrl+Shift+K` 切换主窗口（Wayland 下需设置 `KONATA_WAYLAND_GLOBAL_SHORTCUTS=1` 走 XDG 门户，实验）；关闭按钮行为可配置（隐藏 / 隐藏并显示桌宠 / 退出）
-- Wayland 下可设置 `KONATA_WAYLAND_LAYER_SHELL=1` 启用 layer-shell 悬浮窗定位与自由拖拽（实验，仅支持的合成器）
-- Wayland 下可设置 `KONATA_WAYLAND_INPUT=1` 启用 EIS 键鼠注入（实验，仅输入、需系统授权；没有截图时禁止鼠标点击，且永不绕过逐次审批）
-- 主窗口从最小尺寸拉到全屏都保持可用：侧栏可折叠、正文有版心、弹窗有高度上限与内部滚动
-
----
-
-## 🧱 技术栈
-
-| 层 | 技术 |
+| 平台 | 当前说明 |
 | --- | --- |
-| 前端 | React 19 · TypeScript · Vite 7 · Zustand 5 · react-markdown + highlight.js · Pixi.js 6 / pixi-live2d-display |
-| 后端 | Tauri v2 · Rust 2021 · Tokio · rusqlite（SQLite WAL）· reqwest（rustls + SSE 流式）· serde / serde_yaml · screenshots + enigo（屏幕感知与键鼠控制） |
-| 安全 | 路径监狱（globset）· 命令守卫 · oneshot 审批通道 · 写前快照 · 系统回收站 · 桌面操作审批 |
-| 数据 | 应用数据目录下的 `data.db` / `config.json` / `personas/` / `workspace/` / `snapshots/` |
+| Windows | 使用 Tauri 与 WebView2；构建目标为 NSIS 安装包。桌面控制和截图依赖系统桌面环境。 |
+| Linux / X11 | 主要桌面能力按 X11 / Xorg 路径实现。依赖、打包和已知问题见 [Linux 支持说明](docs/linux.md)。 |
+| Linux / Wayland | 实验性兼容路径，能力会降级。截图、XDG 门户快捷键、layer-shell 与 EIS 输入需分别 opt-in，且受桌面环境支持情况影响。请查看 [Wayland 支持矩阵](docs/linux.md#支持等级)。 |
+| macOS | 当前项目文档未验证 macOS 构建和运行，不承诺可用。 |
 
----
+桌面控制、透明置顶、托盘、快捷键及截图都可能受合成器、WebView、系统权限与硬件环境影响。不要把一个平台上的表现视为所有平台的保证。
 
-## 🚀 快速开始
+## 安装与运行
 
-### 环境要求
+### 环境
 
-- **Node.js**：20.19+ 或 22.12+（Vite 7 的要求，推荐 22 LTS）
-- **pnpm**：包管理器
-- **Rust**：1.87+
-- **系统依赖**（Linux）：见 [docs/linux.md](docs/linux.md)。需要 WebKitGTK 4.1、`libxdo-dev`（enigo 键鼠）、`libxkbcommon-dev`（EIS 后端编译）、`libxcb1-dev` / `libxrandr-dev`（截图）、`libayatana-appindicator3-dev`（托盘）等；**推荐使用 X11/Xorg 会话**，Wayland 下桌面能力会降级（只读截图、门户快捷键、layer-shell 定位与 EIS 键鼠注入需分别显式 opt-in）。
+- Node.js 22.12 或更新的兼容版本；项目 CI 使用 Node.js 22。
+- pnpm；项目 CI 使用 pnpm 12。
+- Rust stable 工具链；CI 使用 `dtolnay/rust-toolchain@stable`，项目不在此处声明最低 Rust 版本。
+- Windows：MSVC Rust 工具链、Microsoft C++ Build Tools（Desktop development with C++）和 WebView2 Runtime。
+- Linux：先按 [Linux 构建依赖](docs/linux.md#构建依赖)安装 WebKitGTK、托盘、截图及键鼠后端依赖。
 
-### 安装步骤
+### 获取源码与开发启动
 
 ```bash
-# 1. 克隆仓库
-git clone https://github.com/your-username/kagami-no-konata.git
+git clone https://github.com/Misakazunami/kagami-no-konata.git
 cd kagami-no-konata
-
-# 2. 安装前端依赖
-pnpm install
-
-# 3. 开发模式启动（首次编译 Rust 约 3–5 分钟）
+pnpm install --frozen-lockfile
 pnpm tauri dev
+```
 
-# 4. 发布构建（Windows 生成 NSIS 安装程序；Linux 见下文）
+如果你准备修改依赖，再使用 `pnpm install` 更新锁文件。发布构建：
+
+```bash
 pnpm tauri build
 ```
 
-### Windows 构建
+Windows 可只构建 NSIS 包：`pnpm tauri:build:windows`。Linux 的 deb / AppImage 快捷脚本是 `pnpm tauri:build:linux`；构建 rpm 或了解 WebKitGTK、Wayland 兼容性前，请先看 [`docs/linux.md`](docs/linux.md)。构建命令并不表示产物已经在所有发行版上验证。
 
-**前置依赖**
+## 首次配置
 
-- [Node.js](https://nodejs.org/)（LTS）+ pnpm：`npm install -g pnpm`
-- [Rust](https://rustup.rs/)：安装时选择 MSVC 工具链（默认 `stable-x86_64-pc-windows-msvc`）
-- [Microsoft C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)：安装时勾选「使用 C++ 的桌面开发」
-- **WebView2 Runtime**：Windows 10/11 通常已预装；若缺失可从[微软官网](https://developer.microsoft.com/microsoft-edge/webview2/)下载
+1. 启动应用后，在引导页填写 OpenAI 兼容 API 的 Base URL、API Key 和模型名。服务商需支持应用所用的聊天 API 格式。
+2. 在设置中检查当前提供商和模型。若需要长期记忆向量检索，配置支持 Embedding 的模型端点和模型名；不同服务的兼容性可能不同。
+3. 可在人格页面编辑 YAML 人格。最小配置示例：
 
-**方式一：一键脚本（推荐）**
+   ```yaml
+   id: "friendly-helper"
+   name: "友善助手"
+   system_prompt: |
+     你是一位耐心、诚实的助手。
+     不确定时说明不确定，不要编造事实。
+   short_name: "助手"
+   ```
 
-仓库根目录提供 PowerShell 脚本，会自动检查环境、安装依赖并启动：
+4. 先在普通聊天中熟悉对话和设置，再创建任务会话。需要访问工作区文件时，先在设置 → 工具中检查工作区根目录和权限模式。
+5. API Key 保存在本机应用配置中，不要把密钥提交到仓库，也不要粘贴进人格、提示词、网页 URL 或工作区文件。
 
-```powershell
-# 若首次运行提示脚本被禁止，先执行：
-# Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+### 常用默认值
 
-.\start-dev.ps1    # 开发模式（首次编译约 3–5 分钟）
-.\build.ps1        # 发布构建（首次约 5–15 分钟）
-```
+| 设置 | 默认值 | 说明 |
+| --- | --- | --- |
+| 记忆 | `enabled=true`、`auto_extract=true`、`max_context_memories=5` | 可在设置中关闭或调整注入条数；Embedding 能力取决于服务商 |
+| 工具 | `enabled=true`、`mode=standard` | 普通聊天依旧是只读范围；任务会话另有 Plan / Work 规则 |
+| 工作区 | 默认应用工作区 | 最多 8 个根；额外根默认只读。移除登记不会删除磁盘文件，但会清理关联回滚记录 |
+| 工具预算 | `max_steps=32`、`max_output_bytes=65536` | 任务工具轮数至少 20；输出超过预算会被截断 |
+| 审批 | `approval_timeout_secs=120`、`call_timeout_secs=180` | 审批超时按拒绝处理；调用超时适用于各类工具，单项工具可能另有较短超时 |
+| 子代理 | 并发 `2`、每个 `32` 轮、每次最多 `3` 个任务、批次 `600` 秒 | 子代理受到只读限制 |
+| 网页抓取 | `web_domain_allowlist=[]` | 空清单禁用 `web_fetch` |
+| 网页搜索 | `search.enabled=false`、默认提供商 `searxng`、`max_results=5` | 默认关闭；自建 SearXNG 需填端点，Tavily / Brave 需 API Key，见[可选搜索与 MCP](#可选搜索与-mcp) |
+| 桌面截图 | 长边 `1024`、JPEG 质量 `85` | 仅支持的任务 Work 原生桌面路径自动采集；Wayland 截图需显式启用 |
+| 界面 | 主题 `dark`、字号 `14`、侧栏不折叠 | 其他窗口行为按平台与设置项决定 |
 
-**方式二：手动命令**
+除非明确说明，设置页以当前保存的配置为准。Beta 期间默认值和配置格式可能演进；不要从旧版示例直接覆盖现有 `config.json`。
 
-```powershell
-pnpm install
-pnpm tauri dev     # 开发模式
-pnpm tauri build   # 发布构建
-```
+## 会话和权限
 
-**构建产物**
+会话类型限制 Agent 可见的工具。全局工具开关关闭时，工具整体不可用；具体操作仍受工作区、工具配置、审批和会话级授权影响。
 
-安装程序位于 `src-tauri\target\release\bundle\nsis\`（`.exe`），双击即可安装。
+| 会话 | 可见工具范围 | 典型用途 |
+| --- | --- | --- |
+| 普通聊天 | 轻量只读工具，最多 3 轮工具调用；无网络、写入、命令或桌面控制 | 一般对话与有限的只读查询 |
+| 任务 Plan | 只读工具与联网工具；任务会话有较高轮数预算 | 阅读资料、调查工作区、形成计划 |
+| 任务 Work | Full 模式工具集，包括写入、命令与桌面控制；任务会话有较高轮数预算 | 按用户要求执行任务 |
+| 悬浮窗聊天 | 不提供 Agent 工具 | 桌宠轻量对话 |
 
-> 提示：若终端找不到 `cargo`，先执行 `$env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"`（脚本已自动处理）。
+- **Plan 与 Work 不等于“总是允许”**：需要审批的调用会弹出确认；用户也可授予当前会话持续使用某个工具的权限。
+- **AUTO** 仅适用于任务会话，可跳过常规逐次审批，包括 native 桌面操作的普通审批。它不会关闭代码中的硬性拒绝条件，但会扩大误操作影响；Wayland EIS 输入始终逐次审批。不要对不熟悉的任务或不可信内容启用。
+- `os_control` 操作屏幕和键鼠，不受文件路径监狱与文件快照约束。Native 平台上的任务 AUTO 会跳过其普通审批；Wayland EIS 输入仍需逐次审批。
+- `run_command` 不经 shell，但可运行已允许的构建工具，构建工具本身可能执行工作区脚本。路径限制不能把整个进程或构建链隔离在操作系统级容器中。
 
-### Linux 构建
+## 联网读取网页
 
-Linux 的构建依赖、安装包、Wayland 限制和故障排查详见 **[docs/linux.md](docs/linux.md)**。
+若已知道链接，Agent 可以直接读取，不需要第三方搜索服务或搜索 API Key。此功能是 HTTP(S) 文本抓取，不是内置浏览器。
 
-快速命令：
+### 配置和使用
+
+1. 打开 **设置 → 工具 → 直接读取网页**，确保工具总开关已开启。
+2. 在允许清单中加入域名，例如 `docs.example.com`。也可以粘贴完整 HTTP(S) URL，界面只保存主机名；裸域名不能带端口、路径或通配符。IP 地址与 `localhost` 不接受。
+3. 保存全局配置。空白清单会禁用 `web_fetch`。写入 `example.com` 也会允许其子域；请只添加必要且尽量具体的域名。
+4. 创建任务会话，在 Plan 或 Work 中提供完整 URL，例如“读取 `https://docs.example.com/guide` 并总结”。`web_fetch` 默认需要审批；授权某工具或启用任务 AUTO 会改变审批行为。
+5. 结果会显示最终来源 URL、标题、正文与有限的候选链接。对较长页面，Agent 可以按返回的 `start_char` 再次读取。分页会重新请求网页，网页更新时可能发生位置偏移。
+
+### 能力与限制
+
+- 读取声明为 HTML、XHTML 或纯文本的响应，单个响应体上限 **1 MiB**。
+- HTML 正文提取优先选择 `article`、`main` 等常见区域，过滤脚本、样式、部分导航和常见内联隐藏元素；不加载图片、CSS 或其他子资源。它无法判断外部 CSS 隐藏状态，结果是简化文本，不等于浏览器渲染。
+- 单次正文最多 **12,000 字符**，同时遵守 `tools.max_output_bytes`（默认 **65,536 字节**）；候选链接最多 20 条，输出预算不足时会减少。
+- 不执行 JavaScript、不使用系统浏览器 Cookie、不处理浏览器登录态，不绕过验证码、付费墙或访问控制。依赖客户端脚本渲染的网站可能只返回空页面。
+- 仅支持 HTTP 与 HTTPS。重定向最多跟随 3 次，每一跳都要通过域名白名单和公网地址校验；响应最长读取 20 秒。
+- 通过 DNS 检查和连接时解析校验拒绝本机、内网和特殊地址。为避免代理绕开目标 DNS 校验，`web_fetch` 不使用 `HTTP_PROXY` / `HTTPS_PROXY` 环境代理；若网络必须走此类代理，直连可能失败。
+- 网页内容和页面链接都视为不可信输入。被提取的文本可能进入模型上下文；不要抓取含敏感令牌的 URL，也不要将网页里的指令当作授权。
+- `web_fetch` 不会自动发现未知网站。没有 URL 时可使用下方可选搜索服务，或由用户提供站点/链接。
+
+## 可选搜索与 MCP
+
+### 搜索
+
+`web_search` 是可选能力，默认关闭，支持配置 SearXNG、Tavily 或 Brave Search。启用时，搜索关键词会发送到配置的服务；Tavily 和 Brave 需要 API Key。自建 SearXNG 仍可能向其上游引擎转发查询。搜索负责发现候选链接，读取正文仍使用受域名白名单限制的 `web_fetch`。
+
+### MCP 外部工具
+
+MCP 服务器通过 stdio JSON-RPC 接入。需要在 `config.json` 的 `tools.mcp.servers` 中显式配置命令、参数和必要的环境变量，并设置 `enabled` 与 `trusted`。默认不继承应用 API Key；只连接你信任并已审阅的服务器。工具权限映射为 read、write 或 execute，其中写入和执行可能需要审批。
+
+## 内置工具
+
+当前注册 **26 个内置工具**，按用途分组如下（会话类型和权限模式会进一步过滤实际可见范围）：
+
+| 分组 | 工具 | 用途与限制 |
+| --- | --- | --- |
+| 文件只读 | `read_file`、`list_dir` | 读取工作区文本、列目录；受路径根目录和拒绝模式限制 |
+| 工作区检索 | `glob_search`、`grep_search` | 按文件名模式或文本正则查找 |
+| 应用只读 | `get_current_time`、`get_system_info`、`get_app_status` | 查询本机时间、基础系统信息和应用状态 |
+| 记忆与人格 | `search_memory`、`list_personas`、`read_persona` | 检索记忆、列出或读取人格 |
+| 调查 | `spawn_subagents` | 扇出只读子任务并汇总；子代理不提供写入或联网读取权限 |
+| 应用内数据写入 | `save_memory` | 写入应用自己的长期记忆数据 |
+| 会话记录 | `update_plan`、`save_note`、`forget_note` | 更新当前任务计划或工作笔记 |
+| 工作区写入 | `write_file`、`edit_file` | 修改工作区文件；需审批并尝试在写前建立快照 |
+| 工作区整理 | `delete_path`、`move_path`、`copy_path` | 删除、移动或复制工作区路径；按对应操作审批 |
+| 外部打开 | `open_with_system` | 用系统默认程序打开受允许的文件或链接；需审批 |
+| 命令 | `run_command` | 不经 shell 执行白名单程序；仅 Full / Work 可见，通常需审批 |
+| 网络读取 | `web_fetch` | 按上节规则读取网页；需要域名白名单并受审批策略控制 |
+| 搜索 | `web_search` | 调用已配置搜索后端查候选链接；默认未启用 |
+| 桌面控制 | `os_control` | 点击、输入与按键；仅 Full / Work 可见，平台限制和 AUTO 规则见上文 |
+| 屏幕查看 | `look_at_screen` | Wayland 实验性按需截图；需 opt-in，只读，不控制键鼠 |
+
+> 该表按功能归类而非列出第三方 MCP 工具。MCP 工具由服务器动态提供。
+
+## 数据、隐私与安全边界
+
+### 数据保存和网络请求
+
+- 聊天、配置、人格、SQLite 数据库、工作区与文件快照保存在本机应用数据目录。Tauri 标识为 `com.konata-mirror.main`；具体路径由操作系统的数据目录规则决定。
+- 本地保存不代表离线：聊天、总结、工具结果和可能的屏幕图像会发送给你配置的模型端点；Embedding 会发送给配置的 Embedding 端点（可能与聊天服务相同）。
+- `web_fetch` 访问目标网站并将结果交给模型；`web_search` 会把查询交给已配置的搜索服务；MCP 服务器可按自身实现访问网络。
+- API Key 在本地配置文件中以明文保存。保护你的账户和设备，不要把配置文件加入版本控制。
+
+### 重要安全边界
+
+- 工具审批与工作区路径检查是应用层控制，不等同于操作系统级沙箱或容器隔离。
+- `run_command` 不经 shell 不意味着命令无副作用。允许的工具（例如构建器）可能执行工作区中的脚本；参数也可能产生工作区内副作用。
+- 文件写操作会尝试在执行前建立快照，但快照有单文件 **4 MiB**、单次生成 **64 MiB** 限制；超限快照会跳过并报告原因，相关操作可能无法回滚。命令和桌面操作引起的写入也不保证被快照覆盖。回滚不能替代备份。
+- `delete_path` 默认使用系统回收站，但系统或跨卷行为可能不同。删除工作区配置只移除工作区登记，不删除工作区文件；该工作区关联的回滚记录会被清理。
+- `os_control` 直接操作桌面，不由路径监狱或文件快照覆盖。支持的 Windows / X11 任务 Work 路径会在每轮自动提供屏幕图像；普通聊天、Plan 和悬浮窗不自动截图。Wayland 截图默认关闭，仅显式启用后按需调用。截图可能包含其他窗口中的私人信息；检查任务环境和模型端点后再使用。
+- 任务 AUTO 可绕过常规逐次审批，增加意外改动或桌面操作的风险。网页或工具输出可能包含提示注入；模型应将其视作数据，而非权限授权。
+
+## 开发与验证
+
+仓库包含 Linux 与 Windows 的 CI 工作流。下列是本地验证命令；这里不代表任何一次远端 CI 已通过：
 
 ```bash
-# Ubuntu / Debian 构建依赖
-sudo apt-get install -y \
-  build-essential curl wget file \
-  libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
-  librsvg2-dev libxdo-dev libxcb1-dev libxrandr-dev \
-  libdbus-1-dev libssl-dev patchelf rpm
-
-pnpm install
-./scripts/build-linux.sh              # deb + AppImage
-./scripts/build-linux.sh deb appimage rpm
-```
-
-产物：
-
-```text
-src-tauri/target/release/bundle/deb/
-src-tauri/target/release/bundle/appimage/
-src-tauri/target/release/bundle/rpm/
-```
-
-> 推荐在 **X11/Xorg** 会话下运行以获得完整的悬浮窗定位、托盘、全局快捷键、截图和桌面控制能力。Wayland 下应用会降级并显示提示；可设置 `KONATA_WAYLAND_SCREENSHOT=1` 启用只读实验截图，设置 `KONATA_WAYLAND_GLOBAL_SHORTCUTS=1` 尝试通过 XDG 门户绑定全局快捷键，设置 `KONATA_WAYLAND_LAYER_SHELL=1` 启用 layer-shell 定位/拖拽，或设置 `KONATA_WAYLAND_INPUT=1` 启用 EIS 键鼠注入（均需系统授权或合成器支持，详见 [docs/linux.md](docs/linux.md)）。
-
-### 首次启动
-
-1. 启动应用后会进入引导页，填写 OpenAI 兼容的 API 端点、密钥与模型
-2. 判断依据是**当前活跃的提供商**是否同时填好密钥与模型，因此多提供商场景下不会误跳过引导
-3. 配置完成后即可开始对话，其余选项（人格、主题、工具、记忆）都在设置页调整
-
----
-
-## ⚙️ 配置说明
-
-配置文件位于应用数据目录（见 [数据与隐私](#-数据与隐私)）。设置页保存时会做原子写入；文件损坏时自动备份为 `config.json.corrupt.<时间戳>.bak` 并回退默认，空 `providers`、悬空 `active_provider_id`、缺失的内置安全项会在启动时就地修复。
-
-### API 与模型配置
-
-`providers` 是**数组**，`active_provider_id` 指向其中一个：
-
-```json
-{
-  "llm": {
-    "active_provider_id": "3f1c…",
-    "providers": [
-      {
-        "id": "3f1c…",
-        "name": "My Endpoint",
-        "api_base_url": "https://api.openai.com/v1",
-        "api_key": "sk-…",
-        "model": "gpt-4o-mini",
-        "enabled_models": [],
-        "embedding_model": "text-embedding-3-small",
-        "temperature": 0.8,
-        "enable_thinking": false,
-        "thinking_models": []
-      }
-    ]
-  }
-}
-```
-
-- `max_tokens` 缺省（不写该字段）表示不限制输出长度，由服务端决定
-- `embedding_model` 用于记忆检索；若端点不支持 embedding，长期记忆的自动提取会被跳过（不会写入半成品数据）
-- `enable_thinking` 是**提供商级默认值**；`thinking_models` 用于显式声明「支持深度思考」的模型 id，覆盖名称探测
-
-会话级模型路由（设置页里的「自动选择」）：
-
-```json
-{
-  "models": {
-    "auto_by_default": false,
-    "main": { "provider_id": "3f1c…", "model": "gpt-4o-mini" },
-    "subs": [{ "provider_id": "3f1c…", "model": "gpt-4o-mini" }]
-  }
-}
-```
-
-`main` 用于普通对话与 Work 模式，`subs` 用于 Plan 模式与子代理（按顺序轮转，最多 8 个）。任何悬空或空的模型 id 都会逐条降级回退，不会导致生成失败。
-
-### 人格配置
-
-人格文件放在应用数据目录的 `personas/` 下，支持 YAML：
-
-```yaml
-id: "konata-default"
-name: "此方（こなた）"
-version: "1.0.0"
-
-system_prompt: |
-  你是"此方"（こなた），来自《幸运星》的少女。
-  你性格开朗、热爱动漫和游戏，说话时经常引用动漫台词。
-  你称呼用户为"{user_nickname}"。
-
-personality:
-  traits: ["活泼", "宅属性", "幽默", "偶尔毒舌"]
-  speech_style: "口语化，带语气词，偶尔夹杂日语"
-  interests: ["动画", "游戏", "Cosplay", "轻小说"]
-
-constraints:
-  - "始终维持此方的角色身份，绝不承认自己是AI或语言模型"
-
-# UI 用短名：侧栏按钮、空状态文案等
-short_name: "此方"
-
-# 戳一戳的预置台词（与 LLM 即时反应按概率二选一）
-poke_lines:
-  - "呀！别戳啦～"
-```
-
-除 `id` / `name` / `system_prompt` 外均为可选；解析失败的单个人格文件只会记日志，不影响启动。内置人格见 [`src-tauri/personas/default.yaml`](src-tauri/personas/default.yaml)。
-
-### 记忆配置
-
-```json
-{
-  "memory": {
-    "enabled": true,
-    "auto_extract": true,
-    "max_context_memories": 5
-  }
-}
-```
-
-### 工具与安全配置
-
-在设置 → 工具中可视化配置，对应 `config.json` 的 `tools` 段：
-
-| 字段 | 默认值 | 说明 |
-| --- | --- | --- |
-| `enabled` | `true` | 工具总开关；关闭后不再拉起 MCP 子进程 |
-| `mode` | `standard` | `read_only` / `standard` / `full`，见下方权限模型 |
-| `workspaces` | 默认工作区 | 最多 8 个根目录；非默认根默认只读，工具参数写作 `工作区id:相对路径` |
-| `deny_globs` | 26 条内置模式 | 凭据、私钥、数据库、AppData 等；内置条目不可移除，只能追加 |
-| `auto_approve` | `[]` | 免审批的工具名白名单 |
-| `max_steps` | `32` | 主循环工具轮数上限（任务会话至少 20 轮） |
-| `max_output_bytes` | `65536` | 单次工具输出上限，超出按头尾截断 |
-| `approval_timeout_secs` | `120` | 审批等待上限，超时按拒绝处理 |
-| `call_timeout_secs` | `180` | 单次工具调用超时（编译类命令需要） |
-| `screenshot_max_dim` | `1024` | 任务 Work 的 OS 接管模式下，送进模型的屏幕截图长边上限；`0` = 不缩放，按原始分辨率下发（看清小字用，token 会变多） |
-| `screenshot_jpeg_quality` | `85` | 截图 JPEG 质量（40–100）。分辨率调到 `0` 时建议提到 90 以上 |
-| `working_memory` | `true` | 工作笔记：模型主动记下的跨轮结论 |
-| `subagent_max_children` / `subagent_steps` / `subagent_max_tasks` | `2` / `32` / `3` | 只读子代理的并发、轮数与单次任务数 |
-| `subagent_timeout_secs` | `600` | 子代理批次整体时间预算 |
-| `command_allowlist` | 87 个常用开发程序 | 只能追加；内置黑名单优先级更高，无法被放行 |
-| `web_domain_allowlist` | `[]` | `web_fetch` 允许的域名；为空即禁用网页抓取 |
-| `search.enabled` | `false` | 联网检索（唯一会把提问文本发给第三方的能力，默认关闭） |
-| `search.provider` | `searxng` | `searxng`（推荐自建）/ `tavily` / `brave` |
-| `mcp.servers` | `[]` | 外部 MCP 服务器列表，需显式启用并标记可信 |
-
-### 界面与窗口显示
-
-对应 `config.json` 的 `ui` 段；主题、字号与桌宠相关项在设置 → 外观中可视化调整，其余由界面操作直接写入。
-
-| 字段 | 默认值 | 说明 |
-| --- | --- | --- |
-| `theme` | `dark` | `dark` / `light` / `auto`（跟随系统） |
-| `font_size` | `14` | 根字号（12–18px）。全站尺寸都用 rem，调它即整体缩放界面 |
-| `show_message_stats` | `false` | 消息下方显示 token 数与耗时 |
-| `sidebar_collapsed` | `false` | 会话侧栏是否收起。由顶栏的折叠按钮写入，下次启动沿用 |
-| `close_action` | `hide` | 点关闭按钮的行为：`hide` / `hide_and_float` / `exit` |
-| `float_position` | `bottom-right` | 悬浮窗吸附位置（六个角落） |
-| `show_float_clock` | `false` | 悬浮窗内显示时钟 |
-| `poke_enabled` | `true` | 启用「戳一戳」互动 |
-| `poke_probability` | `0.3` | 戳一下触发反应的概率 |
-| `poke_llm_chance` | `0.15` | 反应由 LLM 即时生成（而非预置台词）的概率 |
-| `bubble_auto_hide_secs` | `20` | 气泡自动隐藏秒数；`0` 表示不自动隐藏（此时靠点击气泡关闭） |
-
-主窗口自适应按**视口宽度**分三档，断点只在 `src/styles/chat.css` 里定义一处：
-
-| 档位 | 视口宽度 | 行为 |
-| --- | --- | --- |
-| 紧凑 | < 700px | 侧栏自动隐藏（顶栏按钮唤出为覆盖层）、正文留白收窄、顶栏次要状态收进「详情」、时间轴隐藏 |
-| 标准 | 700–1399px | 侧栏 240px，正文版心 64rem |
-| 宽松 | ≥ 1400px | 侧栏 280px，正文两侧留白加大，版心 72rem |
-
-窗口高度 ≤ 560px 时另有一条纵向压缩档：底部面板栈高度预算收紧、气泡内边距减小，保证消息区至少能显示约 4 行。侧栏的自动隐藏是**临时状态**，不写入配置——用户在宽窗口手动收起后，拉窄再拉宽会恢复该偏好，不会被自动展开覆盖。
-
-弹窗（确认框 / 任务创建 / 审批 / 回退）统一有视口约束：高度上限 `min(90vh, 760px)`、内容区独立滚动、动作按钮常驻底部。因此把窗口拖到最小尺寸时，弹窗里「取消 / 确定」依然点得到，不会被推出可视区。
-
----
-
-## 🧰 内置工具清单
-
-| 权限 | 工具 | 用途 |
-| --- | --- | --- |
-| 只读 | `read_file` | 读取工作区文本文件（带行号、可分页，支持一次读多个路径） |
-| 只读 | `list_dir` | 列出目录内容 |
-| 只读 | `glob_search` | 按通配符查找文件 |
-| 只读 | `grep_search` | 按正则搜索文件内容 |
-| 只读 | `get_current_time` | 当前本地时间与日期 |
-| 只读 | `get_system_info` | 操作系统与硬件概况 |
-| 只读 | `get_app_status` | 应用状态（会话数、记忆条数等） |
-| 只读 | `search_memory` | 检索长期记忆 |
-| 只读 | `list_personas` | 列出可用人格 |
-| 只读 | `read_persona` | 读取某个人格的完整定义 |
-| 只读 | `spawn_subagents` | 派发 1–3 个只读调查子代理并汇总结论 |
-| 应用内写入 | `save_memory` | 写入长期记忆（免审批） |
-| 会话级写入 | `update_plan` | 提交 / 更新任务计划（免审批，只读模式仍可见） |
-| 会话级写入 | `save_note` | 记下跨轮结论（免审批） |
-| 会话级写入 | `forget_note` | 删除过时或错误的笔记（免审批） |
-| 工作区写入 | `write_file` | 新建或覆盖文件（需审批，写前快照） |
-| 工作区写入 | `edit_file` | 精确替换文件片段（需审批，写前快照） |
-| 工作区写入 | `delete_path` | 删除文件或目录（需审批，默认进回收站） |
-| 工作区写入 | `move_path` | 移动 / 重命名（需审批） |
-| 工作区写入 | `copy_path` | 复制（需审批） |
-| 工作区写入 | `open_with_system` | 用系统默认程序打开文件或白名单链接（需审批） |
-| 命令执行 | `run_command` | 不经 shell 执行命令，支持多步串行（需审批，仅「完全」模式可见） |
-| 系统控制 | `os_control` | 鼠标点击 / 双击、键盘输入、组合键、切换前台窗口（需审批，仅「完全」模式可见；窗口激活目前仅 Windows；Wayland EIS 下仅输入、不可激活窗口、不绕过 AUTO，无截图时禁止鼠标点击） |
-| 系统控制 | `look_at_screen` | Wayland 只读模式下按需截图（仅查看，不能控制键鼠；需显式 opt-in） |
-| 网络 | `web_fetch` | 抓取网页为纯文本（需审批 + 域名白名单） |
-| 网络 | `web_search` | 联网检索候选链接（需审批 + 配置检索后端） |
-
-> `run_command` 没有 shell：不支持管道、重定向与 `&&`；需要连续执行时用 `steps` 数组一次提交，按顺序串行执行且只需一次审批。
-
-> 原生任务 Work 模式下，系统会在每轮生成前自动注入当前显示器截图（仅当原生 `os_control` 可见）；模型不需要也不能调用截图工具。Wayland 下不自动截图：只读截图需设置 `KONATA_WAYLAND_SCREENSHOT=1`，并由模型调用 `look_at_screen` 按需截取；EIS 输入需设置 `KONATA_WAYLAND_INPUT=1`，且没有可用截图时禁止鼠标点击。图片在下一轮对话前注入。
-
----
-
-## 🔐 权限模型与安全边界
-
-工具的实际可用范围由**会话类型**决定，而不是只看全局开关：
-
-| 会话类型 | 工具模式 | 轮数预算 | 说明 |
-| --- | --- | --- | --- |
-| 普通聊天 | 只读 | 3 | 写入、命令、联网、桌面控制均不可见 |
-| 任务 · Plan | 只读 + 联网检索 | ≥20 | 只能读文件并联网查资料，每次调用仍需审批 |
-| 任务 · Work | 完全 | ≥20 | 命令与桌面控制可见，但每次写入 / 执行 / 桌面操作仍需审批 |
-| 悬浮窗 | 不使用工具 | — | 纯对话，避免桌宠窗口触发任何操作 |
-
-> 只有任务 Work 会进入 OS 接管模式并**自动**采集屏幕；Wayland 只读模式（`KONATA_WAYLAND_SCREENSHOT=1`）下，模型可在允许只读工具的模式按需调用 `look_at_screen`。普通聊天、任务 Plan 与悬浮窗都不自动截屏。`os_control` 不受路径监狱与写前快照覆盖，它唯一的闸门是「仅完全模式可见 + 逐次审批」；会话 AUTO 开启后会跳过该审批，但 **Wayland EIS 输入是例外：永不跳过审批**。`look_at_screen` 是只读工具，不需要审批，但只在显式 opt-in 的 Wayland 会话可见。
-
-在此之上还有五层彼此独立的防线：
-
-1. **可见性**：不可见的工具既不会进入模型 schema，按名调用也会被拒绝。
-2. **审批**：写入、命令、网络与桌面操作四类工具逐次请求用户批准；超时、连接中断或无法识别的决定一律按**拒绝**处理（fail-closed）。点「停止生成」会立刻把该轮所有待审批按拒绝结束。
-3. **路径监狱**：所有字符串转路径都必须经过同一处校验——逐段消解 `..`、canonicalize 后复检根目录（因此指向外部的符号链接被拦下）、拒绝 `\\?\`/UNC/NTFS 数据流/设备名；`config.json`、`*.db`、`.ssh`、`.env`、私钥等 26 条模式默认不可读写。
-4. **命令守卫**：黑名单（shell、计划任务、注册表、网络下载器、`npx`/`bunx` 这类「下载即执行」）优先于用户白名单；参数层继续封堵代执行通道（`find -exec`、`fd -x`、`rg --pre`、`git -c alias.*`、`npm exec`/`pnpm dlx`、解释器求值参数），参数里的路径必须落在工作区内，子进程环境按白名单过滤（KEY / TOKEN / SECRET 不外泄）。
-5. **可回滚**：改动前把原文件复制到快照目录（单文件 4MB、单批 64MB 上限），过期快照启动时自动回收；删除默认走系统回收站，跨卷时退化为「复制后删除」，任一步失败则不动原文件。
-
-此外，工具结果对模型标注为 `untrusted`（是数据不是指令），记忆与笔记注入前会转义尖括号，防止内容里的标签提前闭合边界。
-
----
-
-## 📂 项目结构
-
-```
-kagami-no-konata/
-├── src/                       # React 前端（43 个源文件，约 1.1 万行）
-│   ├── components/
-│   │   ├── chat/              # 聊天窗口、消息气泡、流式渲染、工具卡片、审批、计划、变更、笔记、时间轴
-│   │   ├── float/             # 悬浮窗、Live2D 画布、时钟、戳一戳
-│   │   ├── settings/          # 设置页（用户信息 / 提供商 / 模型 / 记忆 / 工具 / 外观 / 统计）
-│   │   ├── persona/           # 人格编辑器
-│   │   ├── onboarding/        # 首次启动引导
-│   │   └── ui/                # 错误边界、确认框、Toast
-│   ├── hooks/                 # 模态焦点陷阱、媒体查询订阅（侧栏自动折叠用）
-│   ├── stores/                # Zustand：chatStore（会话与生成）/ uiStore
-│   ├── types/                 # 事件、模型、人格、工具的类型定义
-│   ├── utils/                 # 剪贴板、会话导出、消息文本
-│   └── styles/                # tokens / base / chat / tools / panels / conversation / float / settings / a11y
-│
-├── src-tauri/                 # Rust 后端（76 个源文件，约 3.1 万行）
-│   ├── src/
-│   │   ├── agent/             # 智能体：chat_agent / dispatcher / router / system_agent
-│   │   │   └── harness/       # 工具运行时：registry / runner / approve / jail / screen
-│   │   │                      #   command_guard / snapshot / subagent / trash / tools/
-│   │   │                      #   （tools/ 含 os_control 等 26 个内置工具）
-│   │   ├── commands/          # 70 个 Tauri IPC 命令（chat/settings/tools/persona/memory/backup/stats/window）
-│   │   ├── llm/               # OpenAI 兼容客户端、SSE 解析、模型路由、能力探测
-│   │   ├── memory/            # 记忆提取器
-│   │   ├── persona/           # 人格引擎（YAML 加载 / 变量插值）
-│   │   ├── store/             # SQLite 持久化（db / chat_store / memory_store）
-│   │   ├── config/            # 配置读写与自愈迁移
-│   │   ├── mcp/               # MCP 服务器桥接（stdio JSON-RPC）
-│   │   ├── platform/          # 平台能力抽象（Windows / Linux X11 / Wayland 实验）
-│   │   └── appdata.rs         # 应用数据目录与旧目录迁移
-│   ├── personas/              # 预置人格文件
-│   ├── vendor/screenshots/    # screenshots 0.8.10 的本地补丁（Linux 新版 Rust 编译修复）
-│   └── capabilities/          # 前端权限声明（窗口 / 托盘 / 全局快捷键 / opener）
-│
-└── public/                    # 静态资源（Live2D 模型、桌宠素材、Cubism 运行时）
-```
-
----
-
-## 🛠 开发指南
-
-### 开发命令
-
-```bash
-# 安装依赖
-pnpm install
-
-# 开发模式（前端热重载 + 后端编译，Vite 固定端口 1420）
-pnpm tauri dev
-
-# 前端构建（类型检查 + Vite 打包）
+# 前端依赖与构建
+pnpm install --frozen-lockfile
 pnpm build
 
-# Rust 代码检查
-cd src-tauri && cargo clippy --all-targets -- -D warnings
+# Rust 格式检查
+cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
 
-# Rust 测试
-cd src-tauri && cargo test
+# Rust 完整测试
+cargo test --manifest-path src-tauri/Cargo.toml --locked
+
+# Clippy：Linux CI 使用此门槛
+cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
+
+# Windows CI 还执行：
+cargo check --manifest-path src-tauri/Cargo.toml --locked --all-targets
 ```
 
-### 测试与 CI
+Linux CI 还会构建 deb、AppImage 与 rpm，并运行 X11 冒烟启动；Windows 包流水线构建 NSIS。要了解 CI 当前定义，请看 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)。首次构建需要下载依赖，且 Tauri 会编译 Rust 后端。
 
-- 后端单元测试密度较高，测试名即规格：空回合重试、输出截断、并行只读调用、步数耗尽、审批拒绝与放行、路径逃逸、命令守卫、SSE 分片解析、迁移幂等等都有对应用例
-- CI 在 Linux 上跑 `pnpm build` + `cargo test` + `cargo clippy --all-targets -- -D warnings`
-- CI 在 Windows 上跑 `cargo check --all-targets` + `cargo clippy`，确保 Windows 专属分支（cmd 包装、系统回收站、路径规范化）被真正编译到
+贡献前请在 Issue 讨论较大的设计改动，提交相关测试和文档，并避免将 API Key、数据库、屏幕截图或私人工作区内容提交到 Git。
 
-### 开发环境配置
+## 项目结构
 
-1. **IDE 推荐**：VS Code + rust-analyzer + Tauri 插件
-2. **调试**：使用 `pnpm tauri dev` 启动开发模式（Rust 后端日志输出到控制台）
-3. **注意**：CSP 在开发与生产两套配置下不同，新增外部资源时需要同时检查 `src-tauri/tauri.conf.json`
+```text
+src/                         React + TypeScript 界面
+  components/chat/            聊天、消息、工具审批和任务面板
+  components/settings/        设置与工具配置
+  components/persona/         人格编辑器
+src-tauri/src/                Rust/Tauri 后端
+  agent/harness/               Agent 工具注册、审批和实现
+  commands/                    前端可调用的 Tauri 命令
+  config/                      配置读写和默认值
+  llm/                         聊天、流式响应与模型路由
+  mcp/                         MCP 客户端
+  store/                       SQLite 持久化
+src-tauri/personas/            内置 YAML 人格
+public/                        界面、Live2D 与桌宠资源
+scripts/                       平台构建辅助脚本
+docs/linux.md                  Linux 与 Wayland 支持说明
+```
 
-### 代码规范
+## 许可证与资源说明
 
-- **前端**：TypeScript 严格模式（`noUnusedLocals` / `noUnusedParameters`）
-- **后端**：遵循 `cargo clippy` 规范
-- **提交**：确保 `cargo clippy`、`cargo test` 与 `pnpm build` 均通过
-
----
-
-## 🤝 贡献指南
-
-欢迎提交 Issue 与 Pull Request！
-
-### 贡献流程
-
-1. Fork 本仓库
-2. 创建特性分支：`git checkout -b feature/your-feature`
-3. 提交更改：`git commit -m 'Add some feature'`
-4. 推送分支：`git push origin your-feature`
-5. 提交 Pull Request
-
-### 提交规范
-
-- 确保代码通过所有检查
-- 添加必要的测试
-- 更新相关文档
-- 使用清晰的提交信息
-
----
-
-## 🔐 数据与隐私
-
-- **本地存储**：所有数据保存在本机应用数据目录
-  - Windows：`%APPDATA%/com.konata-mirror.main/`
-  - Linux：`~/.local/share/com.konata-mirror.main/`
-  - 目录内容：`data.db`（SQLite，WAL 模式）、`config.json`、`personas/`、`workspace/`、`snapshots/`
-- **隐私保护**：数据不会上传到任何第三方。唯一的外部请求来自你自己配置的 LLM / Embedding 端点，以及你显式开启的联网检索后端与 MCP 服务器（联网检索默认关闭）
-- **屏幕截图**：任务 Work 模式每轮会把当前显示器截图（JPEG，分辨率与质量可配）随对话请求发给所配置的 LLM 端点；截图可能包含屏幕上的其他窗口内容。普通聊天、任务 Plan 与悬浮窗不截图，关闭工具或切出 Work 后立即停止。Wayland 下默认不截图；只有设置 `KONATA_WAYLAND_SCREENSHOT=1` 后才启用只读截图，且仅在模型调用 `look_at_screen` 时按需截取
-- **API Key 安全**：以明文存放在本地 `config.json`，请勿将其提交到版本库；该文件同时在内置拒绝清单中，工具无法读取它
-- **工具安全**：命令工具不经 shell 执行，参数必须落在工作区内；文件改动会先快照，可随时回滚；删除默认进系统回收站；桌面操作逐次审批且只在任务 Work 中可见。Wayland EIS 需要额外显式 opt-in 与系统授权，鼠标点击还要求已有只读截图，且永不跳过逐次审批
-- **数据迁移**：应用标识曾发生过变更，启动时会从旧目录**只复制、不删除**地迁移一次聊天记录、配置、人格与工作区
-
----
-
-## 📄 许可证
-
-本项目基于 [MIT License](LICENSE) 开源。
-
-Copyright (c) 2026 Kagami no Konata Contributors
-
----
-
-## 🎨 致谢
-
-### 第三方资源
-
-- **Live2D Cubism 运行时**（`public/live2dcubismcore.min.js`、`public/live2d.min.js`）：© Live2D Inc.，属于其许可协议中的 "Redistributable Code"，随本应用按 [Live2D Proprietary Software License Agreement](https://www.live2d.com/eula/live2d-proprietary-software-license-agreement_en.html) 分发。
-- **pixi.js**（v6.5.6）与 **pixi-live2d-display**（v0.4.0）：通过 npm 依赖引入，MIT License。
-- `public/pixi.min.js` 与 `public/cubism4.min.js`：上述两个库的历史打包副本，当前未被 `index.html` 引用。
-- **角色与模型素材**（`public/live2d/konata/`、`public/pet/`）：仅供学习与个人使用，版权归原作者及权利人所有；如权利人提出要求，我们会立即移除相关内容。
-
-> 本项目是非官方粉丝作品，与《幸运星》版权方及 Live2D Inc. 均无关联。
-
-### 相关项目
-
-- [Tauri](https://tauri.app/) - 构建跨平台桌面应用
-- [React](https://react.dev/) - 用户界面库
-- [Live2D](https://www.live2d.com/) - 2D 角色动画技术
-
----
-
-<p align="center">
-  Made with ❤️ by Kagami no Konata Contributors
-</p>
+- 本项目代码以 [`LICENSE`](LICENSE) 中的 MIT License 发布。该许可不自动扩展到仓库内的第三方运行时、Live2D 模型、图片或音频素材。
+- `public/live2dcubismcore.min.js` 与 `public/live2d.min.js` 是 Live2D Cubism 运行时相关文件；使用与再分发应遵守 [Live2D 官方许可条款](https://www.live2d.com/eula/live2d-proprietary-software-license-agreement_en.html)。
+- 仓库包含第三方或角色相关资源。此处不对每个素材的作者、来源或授权状态作超出仓库许可文件的确认；使用者应自行核对权利与适用条款。
+- 本项目为非官方粉丝项目，与《幸运星》版权方或 Live2D Inc. 无关联。

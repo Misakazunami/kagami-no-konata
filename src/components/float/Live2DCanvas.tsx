@@ -29,6 +29,7 @@ export function Live2DCanvas({ modelPath, width, height, onModelLoaded, onError 
 
     initializedRef.current = true;
     console.log('[Live2DCanvas] Initializing...');
+    let disposed = false;
 
     try {
       // 创建 PIXI 应用
@@ -45,6 +46,16 @@ export function Live2DCanvas({ modelPath, width, height, onModelLoaded, onError 
       // 加载模型
       Live2DModel.from(modelPath)
         .then((model) => {
+          // 组件可能在模型加载期间已经卸载（加载失败 → 回退静态图）：
+          // 此时必须销毁这个迟到的模型，不能把 ticker 留在后台持续渲染。
+          if (disposed) {
+            try {
+              model.destroy();
+            } catch (error) {
+              console.warn('[Live2DCanvas] Late model destroy failed:', error);
+            }
+            return;
+          }
           console.log('[Live2DCanvas] Model loaded!', model.width, model.height);
 
           // 缩放模型以适应窗口，底部对齐
@@ -80,10 +91,23 @@ export function Live2DCanvas({ modelPath, width, height, onModelLoaded, onError 
       onError?.(error as Error);
     }
 
-    // 不在清理函数中销毁 PIXI 应用
     return () => {
-      // 只清理引用，不销毁应用
+      disposed = true;
       modelRef.current = null;
+      initializedRef.current = false;
+      const app = appRef.current;
+      appRef.current = null;
+      // 卸载（包括模型加载失败后回退静态图）时必须销毁渲染器与 ticker，
+      // 否则 PIXI 会在后台以 60fps 继续绘制并持有 WebGL 资源。
+      if (app) {
+        try {
+          // Canvas belongs to React. Removing it here breaks StrictMode's
+          // setup → cleanup → setup cycle and can cause a double remove on unmount.
+          app.destroy(false, { children: true, texture: true, baseTexture: true });
+        } catch (error) {
+          console.warn('[Live2DCanvas] PIXI destroy failed:', error);
+        }
+      }
     };
   }, [modelPath, width, height]);
 

@@ -147,6 +147,12 @@ pub fn run() {
                 if pruned > 0 {
                     eprintln!("[snapshot] 已回收 {} 组过期文件快照", pruned);
                 }
+                // 只报告配置中缺失的工作区引用，不因配置恢复默认而清除回滚数据。
+                if let Err(e) =
+                    commands::tools::reconcile_workspace_references(&app_config, &chat_store)
+                {
+                    eprintln!("[workspace] 清理历史工作区引用失败（不影响启动）: {}", e);
+                }
             }
 
             // 第二个连接不再执行迁移（migrations 只应运行一次），
@@ -249,8 +255,11 @@ pub fn run() {
 
                     match close_action.as_str() {
                         "exit" => {
-                            // 退出程序（不阻止默认关闭）
-                            std::process::exit(0);
+                            // 通过事件循环正常退出：让托管状态（MCP 子进程、
+                            // 数据库连接等）的析构函数有机会运行。
+                            // `std::process::exit` 会跳过全部清理并留下孤儿进程。
+                            api.prevent_close();
+                            app_handle.exit(0);
                         }
                         "hide_and_float" => {
                             // 隐藏主窗口并打开悬浮窗

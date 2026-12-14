@@ -469,7 +469,7 @@ impl CommandGuard {
         let program_path = resolve_program(program, &cwd, &self.allow, workspaces)?;
 
         // ─── 5. 参数中的路径必须在工作区内 ───
-        check_path_args(args, &cwd, workspaces)?;
+        check_path_args(&base, args, &cwd, workspaces)?;
 
         // ─── 6. Windows 脚本宿主：构造 cmd.exe /d /s /c 的命令串 ───
         //
@@ -611,15 +611,14 @@ fn check_sensitive_args(base: &str, args: &[String]) -> Result<(), String> {
 
         // 解释器求值参数：python -c / node -e / ruby -e ...
         if is_interp {
-            if EVAL_FLAGS.contains(&arg) {
+            if let Some(flag) = interpreter_eval_flag(arg) {
                 return Err(format!(
                     "已阻止解释器求值参数「{}」：不允许把代码字符串直接交给 {} 执行",
-                    arg, base
+                    flag, base
                 ));
             }
-            // -m / --module 只允许安全模块
-            if arg == "-m" || arg == "--module" {
-                let module = args.get(i + 1).ok_or_else(|| "-m 缺少模块名".to_string())?;
+            // -m / --module（含粘连写法 `-mhttp.server`）只允许安全模块
+            if let Some(module) = interpreter_module_arg(arg, args.get(i + 1)) {
                 if !SAFE_MODULES.contains(&module.as_str()) {
                     return Err(format!(
                         "已阻止模块「{}」：{} -m 只允许白名单模块（{}）",
@@ -651,6 +650,59 @@ fn check_sensitive_args(base: &str, args: &[String]) -> Result<(), String> {
         i += 1;
     }
     Ok(())
+}
+
+/// 解释器的求值开关，兼容 `--eval=code`、`-cprint(1)` 等粘连写法
+///
+/// 只按精确相等比较会被这些写法绕过：Python 接受 `-cCOMMAND`，
+/// Node 接受 `-eCODE`，`python -mhttp.server` 等同于 `python -m http.server`。
+fn interpreter_eval_flag(arg: &str) -> Option<&str> {
+    // Unix-style short switches are case-sensitive: Python -I / -E and Ruby -E
+    // are not the eval/interactive switches -i / -e.
+    let matches_flag = |name: &str, flag: &str| {
+        if name.starts_with("--") || name.starts_with('/') {
+            flag.eq_ignore_ascii_case(name)
+        } else {
+            name == flag
+        }
+    };
+    if EVAL_FLAGS.iter().any(|flag| matches_flag(arg, flag)) {
+        return Some("求值参数");
+    }
+    if let Some((name, _)) = arg.split_once('=') {
+        if EVAL_FLAGS.iter().any(|flag| matches_flag(name, flag)) {
+            return Some("求值参数");
+        }
+    }
+    // 单横线短选项的粘连形式（`-c...` / `-e...` / `-p...` …）
+    if arg.starts_with('-')
+        && !arg.starts_with("--")
+        && arg.len() > 2
+        && EVAL_FLAGS
+            .iter()
+            .any(|flag| flag.len() == 2 && flag.starts_with('-') && arg.starts_with(flag))
+    {
+        return Some("求值参数");
+    }
+    None
+}
+
+/// 解析 `-m 模块` / `--module 模块` / `--module=模块` / `-m模块`
+fn interpreter_module_arg(arg: &str, next: Option<&String>) -> Option<String> {
+    if arg == "-m" || arg == "--module" {
+        return Some(next.cloned().unwrap_or_default());
+    }
+    if let Some(rest) = arg.strip_prefix("--module=") {
+        return Some(rest.to_string());
+    }
+    if !arg.starts_with("--") {
+        if let Some(rest) = arg.strip_prefix("-m") {
+            if !rest.is_empty() {
+                return Some(rest.strip_prefix('=').unwrap_or(rest).to_string());
+            }
+        }
+    }
+    None
 }
 
 /// `git` 上"配置即代执行"的逃逸面
@@ -751,10 +803,43 @@ fn check_git_destructive_subcommands(args: &[String]) -> Result<(), String> {
             continue;
         }
         if lower == "clean" {
-            let dry_run = args[i + 1..].iter().any(|a| a == "-n" || a == "--dry-run");
-            if !dry_run {
+            // 逐项解析而**不是**在整段参数里找 `-n`：
+            // `git clean -f -e --dry-run` 里 `--dry-run` 是 `-e` 的排除模式值，
+            // 并不是 dry-run；扁平扫描会把它误判成安全而放行真正的删除。
+            // 这里只接受已知的布尔开关（含短选项组合），其它选项一律拒绝，
+            // 避免未知的取值选项把后面的 `--dry-run` 吃掉。
+            let mut dry_run = false;
+            let mut only_known_flags = true;
+            for arg in &args[i + 1..] {
+                if arg == "--" {
+                    break;
+                }
+                if arg == "--dry-run" {
+                    dry_run = true;
+                    continue;
+                }
+                if arg.starts_with("--") {
+                    only_known_flags = false;
+                    break;
+                }
+                if let Some(flags) = arg.strip_prefix('-').filter(|flags| !flags.is_empty()) {
+                    if flags
+                        .chars()
+                        .all(|c| matches!(c, 'n' | 'd' | 'f' | 'q' | 'x' | 'X'))
+                    {
+                        if flags.contains('n') {
+                            dry_run = true;
+                        }
+                        continue;
+                    }
+                    only_known_flags = false;
+                    break;
+                }
+                // 非选项：pathspec，不影响选项解析
+            }
+            if !dry_run || !only_known_flags {
                 return Err(
-                    "已阻止 git clean：批量删除不经过回收站与快照。请先用 `git clean -n` 预览，再用 delete_path 逐项删除（可回滚）".to_string(),
+                    "已阻止 git clean：批量删除不经过回收站与快照。只允许 `git clean -n` / `--dry-run` 预览，且不接受 `-e/--exclude` 等其它选项；确认后用 delete_path 逐项删除（可回滚）".to_string(),
                 );
             }
         }
@@ -817,18 +902,161 @@ fn check_tool_specific_args(base: &str, args: &[String]) -> Result<(), String> {
 
 /// `npm exec` / `pnpm dlx` / `yarn dlx` 等会下载并执行任意包
 fn check_package_runner_args(base: &str, args: &[String]) -> Result<(), String> {
-    let non_flags: Vec<&String> = args.iter().filter(|arg| !arg.starts_with('-')).collect();
-    let Some((first, rest)) = non_flags.split_first() else {
+    /// 全局选项若带一个独立的值，必须跳过它的值再找子命令：
+    /// `npm --prefix . exec evil` 的第一个非选项参数是 `.`，真正子命令是 `exec`。
+    /// 必须按包管理器分别声明：npm 不认识 pnpm 的 --filter，会把它当作
+    /// 未知布尔配置，而后面的 exec 仍是子命令；跨工具共用取值表会误吞 exec。
+    const NPM_VALUE_OPTS: &[&str] = &[
+        "--prefix",
+        "--workspace",
+        "--registry",
+        "--cache",
+        "--userconfig",
+        "--globalconfig",
+        "--loglevel",
+        "--tag",
+        "--otp",
+        "--script-shell",
+        "--location",
+        "--include",
+        "--omit",
+        "--audit-level",
+    ];
+    const PNPM_VALUE_OPTS: &[&str] = &[
+        "--dir",
+        "--filter",
+        "--registry",
+        "--store-dir",
+        "--virtual-store-dir",
+        "--reporter",
+    ];
+    const YARN_VALUE_OPTS: &[&str] = &[
+        "--cwd",
+        "--cache-folder",
+        "--modules-folder",
+        "--network-timeout",
+        "--network-concurrency",
+        "--mutex",
+        "--global-folder",
+    ];
+    /// 确认是布尔型的全局选项（不会吞掉下一个参数）
+    const NPM_BOOL_OPTS: &[&str] = &[
+        "--silent",
+        "--verbose",
+        "--yes",
+        "--json",
+        "--help",
+        "--version",
+        "--dry-run",
+        "--global",
+        "--no-audit",
+        "--no-fund",
+        "--ignore-scripts",
+        "--offline",
+        "--prefer-offline",
+    ];
+    const PNPM_BOOL_OPTS: &[&str] = &[
+        "--silent",
+        "--help",
+        "--version",
+        "--recursive",
+        "--offline",
+        "--frozen-lockfile",
+        "--ignore-scripts",
+        "--production",
+        "--workspace-root",
+    ];
+    const YARN_BOOL_OPTS: &[&str] = &[
+        "--silent",
+        "--help",
+        "--version",
+        "--offline",
+        "--ignore-scripts",
+        "--production",
+        "--frozen-lockfile",
+    ];
+    let (value_opts, bool_opts) = match base {
+        "npm" => (NPM_VALUE_OPTS, NPM_BOOL_OPTS),
+        "pnpm" => (PNPM_VALUE_OPTS, PNPM_BOOL_OPTS),
+        "yarn" => (YARN_VALUE_OPTS, YARN_BOOL_OPTS),
+        _ => (&[][..], &[][..]),
+    };
+
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = &args[idx];
+        if arg == "--" {
+            idx += 1;
+            break;
+        }
+        if arg.starts_with('-') && arg.len() > 1 {
+            // 等号形式也必须是本工具已知选项，不能放行未知开关。
+            let (name, attached) = match arg.split_once('=') {
+                Some((name, _)) => (name, true),
+                None => (arg.as_str(), false),
+            };
+            let known = if arg.starts_with("--") {
+                value_opts
+                    .contains(&name)
+                    .then_some(true)
+                    .or_else(|| bool_opts.contains(&name).then_some(false))
+            } else {
+                // 短选项区分大小写（`-D` 与 `-d` 含义不同），按原样匹配
+                match (base, name) {
+                    ("npm", "-w") | ("pnpm", "-C" | "-F") => Some(true),
+                    ("npm", "-s" | "-g" | "-y" | "-h" | "-v")
+                    | ("pnpm", "-s" | "-r" | "-w" | "-h" | "-v")
+                    | ("yarn", "-s" | "-h" | "-v") => Some(false),
+                    _ => None,
+                }
+            };
+            match known {
+                Some(true) => {
+                    if attached {
+                        idx += 1;
+                        continue;
+                    }
+                    if args.get(idx + 1).is_none_or(|value| value.starts_with('-')) {
+                        return Err(format!(
+                            "{} 全局选项「{}」缺少明确的值；请把子命令放在选项之前",
+                            base, arg
+                        ));
+                    }
+                    // 取值的全局选项：连同它的值一起跳过
+                    idx += 2;
+                    continue;
+                }
+                Some(false) => {
+                    idx += 1;
+                    continue;
+                }
+                // 无法判断是否会吞掉下一个参数：拒绝，而不是猜。
+                // 把选项放到子命令后面即可正常使用。
+                None => {
+                    return Err(format!(
+                        "无法安全判定 {} 的子命令：未知的全局选项「{}」可能带值。请把子命令放在选项之前，或把该选项放在子命令之后",
+                        base, arg
+                    ));
+                }
+            }
+        }
+        break;
+    }
+    let Some(first) = args.get(idx) else {
         return Ok(());
     };
     let sub = first.to_ascii_lowercase();
-    // `npm init <template>` 会运行模板包（`npm init -y` 不会，故只在有非开关参数时拦截）
-    let runs_code = PACKAGE_EXEC_SUBCOMMANDS.contains(&sub.as_str())
-        || (sub == "init" && rest.iter().any(|arg| !arg.starts_with('-')));
-    if runs_code {
+    if PACKAGE_EXEC_SUBCOMMANDS.contains(&sub.as_str()) {
         return Err(format!(
             "已阻止 {} {}：该子命令会下载并执行任意包（远程代码执行通道）",
             base, sub
+        ));
+    }
+    // `npm init <template>` 会运行模板包（`npm init -y` 不会，故只在有非开关参数时拦截）
+    if sub == "init" && args[idx + 1..].iter().any(|arg| !arg.starts_with('-')) {
+        return Err(format!(
+            "已阻止 {} init <template>：模板参数会下载并执行任意包（远程代码执行通道）",
+            base
         ));
     }
     Ok(())
@@ -902,12 +1130,34 @@ fn path_candidates(arg: &str) -> Vec<&str> {
 }
 
 /// 参数中的绝对路径与 `..` 逃逸检查
-fn check_path_args(args: &[String], cwd: &Path, workspaces: &WorkspaceSet) -> Result<(), String> {
+fn check_path_args(
+    base: &str,
+    args: &[String],
+    cwd: &Path,
+    workspaces: &WorkspaceSet,
+) -> Result<(), String> {
     for arg in args {
+        // Only known no-path MSVC/MSBuild switches are exempt. Arbitrary slash
+        // strings, /I<path>, /Fo<path>, and /property:... still undergo checks.
+        if cfg!(windows) && is_windows_non_path_switch(base, arg) {
+            continue;
+        }
         for candidate in path_candidates(arg) {
             let candidate = candidate.trim();
             if candidate.is_empty() {
                 continue;
+            }
+
+            // Windows 的 `\foo`（仅根）与 `C:foo`（盘符相对）不是
+            // `Path::is_absolute()`，无法安全映射到某个工作区根：
+            // 子进程却会按当前盘/当前目录解析，可能逃出沙箱。统一拒绝。
+            if cfg!(windows)
+                && (candidate.starts_with('\\') || is_windows_drive_relative(candidate))
+            {
+                return Err(format!(
+                    "已阻止参数「{}」：Windows 根相对路径/盘符相对路径无法约束在工作区内，请使用工作区内的相对路径或带盘符的绝对路径",
+                    arg
+                ));
             }
 
             if looks_like_absolute_arg(candidate, cfg!(windows)) {
@@ -939,9 +1189,81 @@ fn check_path_args(args: &[String], cwd: &Path, workspaces: &WorkspaceSet) -> Re
                     }
                 }
             }
+
+            // 相对路径也必须做真实文件系统复检：工作区里的符号链接/junction
+            // 可能指向外部，子进程按相对路径打开时会跟随链接逃出沙箱。
+            // 只在“像路径”（含分隔符）或路径确实存在时检查，避免误伤普通文本参数。
+            let probe = cwd.join(candidate);
+            let has_separator = candidate.contains('/') || candidate.contains('\\');
+            if !candidate.contains("://")
+                && (has_separator || probe.exists() || probe.symlink_metadata().is_ok())
+            {
+                let path_text = resolve_probe_text(&probe);
+                if let Err(e) = workspaces.resolve(&path_text) {
+                    return Err(format!("已阻止参数「{}」：{}", arg, e));
+                }
+            }
         }
     }
     Ok(())
+}
+
+fn is_windows_non_path_switch(base: &str, arg: &str) -> bool {
+    match base {
+        "cl" | "clang-cl" => matches!(
+            arg,
+            "/nologo"
+                | "/c"
+                | "/W0"
+                | "/W1"
+                | "/W2"
+                | "/W3"
+                | "/W4"
+                | "/Wall"
+                | "/WX"
+                | "/WX-"
+                | "/EHsc"
+                | "/MD"
+                | "/MDd"
+                | "/MT"
+                | "/MTd"
+                | "/O1"
+                | "/O2"
+                | "/Od"
+                | "/Zi"
+                | "/Z7"
+                | "/utf-8"
+        ),
+        "msbuild" => matches!(
+            arg,
+            "/nologo" | "/m" | "/maxcpucount" | "/restore" | "/noautoresponse"
+        ),
+        _ => false,
+    }
+}
+
+/// 交给 [`WorkspaceSet::resolve`] 的路径文本：剥掉 Windows `canonicalize`
+/// 产生的 `\\?\` verbatim 前缀（resolve 会拒绝该前缀）。
+fn resolve_probe_text(path: &Path) -> String {
+    let text = path.to_string_lossy().to_string();
+    #[cfg(windows)]
+    {
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{}", rest);
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return rest.to_string();
+        }
+    }
+    text
+}
+
+fn is_windows_drive_relative(value: &str) -> bool {
+    let chars: Vec<char> = value.chars().collect();
+    chars.len() >= 2
+        && chars[0].is_ascii_alphabetic()
+        && chars[1] == ':'
+        && !(chars.len() >= 3 && (chars[2] == '\\' || chars[2] == '/'))
 }
 
 fn is_windows_absolute(value: &str) -> bool {
@@ -962,6 +1284,7 @@ fn looks_like_absolute_arg(value: &str, windows: bool) -> bool {
         || value.starts_with('~')
         || value.starts_with(r"\\")
         || is_windows_absolute(value)
+        || (windows && (value.starts_with('\\') || is_windows_drive_relative(value)))
 }
 
 /// 解析程序路径：带路径分隔符时必须在工作区内，否则在 PATH 中查找
@@ -1388,6 +1711,49 @@ mod tests {
         assert!(guard
             .check("git", &["clean".to_string(), "-n".to_string()], None, &ws)
             .is_ok());
+
+        // `-e --exclude` 会吞掉后面的 token：`--dry-run` 只是排除模式，不是开关
+        for args in [
+            vec!["clean", "-f", "-e", "--dry-run"],
+            vec!["clean", "-f", "--exclude", "--dry-run"],
+            vec!["clean", "-f", "--exclude=--dry-run"],
+            vec!["clean", "-f", "--excl", "--dry-run"],
+        ] {
+            let args: Vec<String> = args.into_iter().map(String::from).collect();
+            let err = check_git_destructive_subcommands(&args).unwrap_err();
+            assert!(err.contains("git clean"), "{args:?} => {err}");
+        }
+        // 真正的 dry-run（含短选项组合）仍然放行
+        for args in [
+            vec!["clean", "-n"],
+            vec!["clean", "--dry-run"],
+            vec!["clean", "-fdn"],
+        ] {
+            let args: Vec<String> = args.into_iter().map(String::from).collect();
+            assert!(check_git_destructive_subcommands(&args).is_ok(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn git_clean_parser_requires_real_dry_run() {
+        for args in [
+            vec!["clean", "-f", "-e", "--dry-run"],
+            vec!["clean", "-f", "--exclude", "--dry-run"],
+            vec!["clean", "-f", "--exclude=--dry-run"],
+            vec!["clean", "-f", "--excl", "--dry-run"],
+        ] {
+            let args: Vec<String> = args.into_iter().map(String::from).collect();
+            let err = check_git_destructive_subcommands(&args).unwrap_err();
+            assert!(err.contains("git clean"), "{args:?} => {err}");
+        }
+        for args in [
+            vec!["clean", "-n"],
+            vec!["clean", "--dry-run"],
+            vec!["clean", "-fdn"],
+        ] {
+            let args: Vec<String> = args.into_iter().map(String::from).collect();
+            assert!(check_git_destructive_subcommands(&args).is_ok(), "{args:?}");
+        }
     }
 
     #[test]
@@ -1400,10 +1766,25 @@ mod tests {
             ("yarn", vec!["dlx", "evil-pkg"]),
             ("npm", vec!["create", "evil-template"]),
             ("npm", vec!["init", "evil-template"]),
+            // 全局选项把真正的子命令推到后面，不能被第一个非选项参数骗过
+            ("npm", vec!["--prefix", ".", "exec", "evil-pkg"]),
+            ("pnpm", vec!["--dir", ".", "dlx", "evil-pkg"]),
+            ("pnpm", vec!["--filter", "workspace-a", "dlx", "evil-pkg"]),
+            ("pnpm", vec!["--filter", "workspace-a", "exec", "evil-pkg"]),
+            ("yarn", vec!["--cwd", ".", "dlx", "evil-pkg"]),
+            ("yarn", vec!["--cwd", ".", "exec", "evil-pkg"]),
+            ("npm", vec!["--silent", "exec", "evil-pkg"]),
         ] {
             let args: Vec<String> = args.into_iter().map(String::from).collect();
             let err = guard.check(program, &args, None, &ws).unwrap_err();
             assert!(err.contains("下载并执行"), "{program} {args:?} => {err}");
+        }
+        // npm does not share pnpm/yarn's value-taking global options. Unknown
+        // options fail closed before any subcommand can be classified.
+        for option in ["--filter", "--cwd"] {
+            let args = [option, "exec", "example-package"].map(String::from);
+            let err = guard.check("npm", &args, None, &ws).unwrap_err();
+            assert!(err.contains("未知的全局选项"), "{option} => {err}");
         }
         // 普通子命令照常
         assert!(guard
@@ -1416,6 +1797,15 @@ mod tests {
                     .into_iter()
                     .map(String::from)
                     .collect::<Vec<_>>(),
+                None,
+                &ws
+            )
+            .is_ok());
+        // 包名恰好叫 exec 的普通安装不能误伤
+        assert!(guard
+            .check(
+                "npm",
+                &["install".to_string(), "exec".to_string()],
                 None,
                 &ws
             )
@@ -1492,6 +1882,10 @@ mod tests {
             ("node", vec!["-e".to_string(), "require('fs')".to_string()]),
             ("ruby", vec!["-e".to_string(), "puts 1".to_string()]),
             ("php", vec!["-r".to_string()]),
+            // 粘连写法与 `=` 写法同样属于求值
+            ("python", vec!["-cprint(1)".to_string()]),
+            ("node", vec!["-econsole.log(1)".to_string()]),
+            ("node", vec!["--eval=console.log(1)".to_string()]),
         ];
         for (program, args) in cases {
             let err = guard.check(program, &args, None, &ws).unwrap_err();
@@ -1521,6 +1915,16 @@ mod tests {
             &ws,
         );
         assert!(ok.is_ok(), "{:?}", ok.err());
+
+        // 粘连的 `-m` 写法不能绕过模块白名单
+        let err = guard
+            .check("python", &["-mhttp.server".to_string()], None, &ws)
+            .unwrap_err();
+        assert!(err.contains("模块"), "{err}");
+        let err = guard
+            .check("python", &["--module=http.server".to_string()], None, &ws)
+            .unwrap_err();
+        assert!(err.contains("模块"), "{err}");
     }
 
     #[test]
@@ -1651,6 +2055,46 @@ mod tests {
         assert!(checked.env.iter().all(|(k, _)| !is_secret_like(k)));
     }
 
+    /// 工作区里的相对符号链接指向外部：子进程跟随链接读取时
+    /// 路径守卫必须像对待绝对路径一样拦住。
+    #[cfg(unix)]
+    #[test]
+    fn blocks_relative_symlink_escape() {
+        let guard = guard();
+        let (ws, tmp) = test_set();
+        let outside = tempdir::Temp::new("outside");
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "top secret").unwrap();
+        let link = tmp.path().join("link.txt");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+
+        let err = guard
+            .check("cat", &["link.txt".to_string()], None, &ws)
+            .unwrap_err();
+        assert!(
+            err.contains("工作区") || err.contains("阻止"),
+            "relative symlink escape not blocked: {err}"
+        );
+    }
+
+    /// Windows 的 `\foo` 与 `C:foo` 无法用 Path::is_absolute 识别，
+    /// 但子进程会按当前盘/当前目录解析，必须直接拒绝。
+    #[cfg(windows)]
+    #[test]
+    fn blocks_windows_rooted_and_drive_relative_paths() {
+        let guard = guard();
+        let (ws, _tmp) = test_set();
+        for arg in [r"\Windows\win.ini", "C:win.ini"] {
+            let err = guard
+                .check("cargo", &[arg.to_string()], None, &ws)
+                .unwrap_err();
+            assert!(
+                err.contains("Windows") || err.contains("阻止"),
+                "{arg} => {err}"
+            );
+        }
+    }
+
     #[test]
     fn environment_is_scrubbed() {
         std::env::set_var("KONATA_TEST_API_KEY", "sk-secret");
@@ -1757,5 +2201,24 @@ mod tests {
         assert!(looks_like_absolute_arg(r"C:\Windows\win.ini", true));
         assert!(looks_like_absolute_arg(r"\\server\share", false));
         assert!(looks_like_absolute_arg("~/x", true));
+        assert!(is_windows_non_path_switch("cl", "/nologo"));
+        assert!(is_windows_non_path_switch("cl", "/W4"));
+        assert!(is_windows_non_path_switch("msbuild", "/m"));
+        assert!(!is_windows_non_path_switch("cl", r"/I\Windows"));
+        assert!(!is_windows_non_path_switch(
+            "msbuild",
+            "/property:OutDir=C:\\outside"
+        ));
+        assert!(!is_windows_non_path_switch("cargo", "/nologo"));
+    }
+
+    #[test]
+    fn interpreter_short_flags_preserve_case_sensitive_non_eval_switches() {
+        assert!(interpreter_eval_flag("-i").is_some());
+        assert!(interpreter_eval_flag("-eCODE").is_some());
+        assert!(interpreter_eval_flag("--eval=print(1)").is_some());
+        assert!(interpreter_eval_flag("-I").is_none());
+        assert!(interpreter_eval_flag("-E").is_none());
+        assert!(interpreter_eval_flag("-Wignore").is_none());
     }
 }

@@ -30,6 +30,8 @@ const MARKER: &str = ".legacy-data-migrated";
 
 /// 工作区目录的复制上限：超过就只提示、不复制，避免拖慢启动
 const MAX_WORKSPACE_COPY_BYTES: u64 = 64 * 1024 * 1024;
+/// 文件改动快照目录的复制上限：与工作区同样的保守策略
+const MAX_SNAPSHOTS_COPY_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct MigrationReport {
@@ -154,7 +156,31 @@ pub fn migrate_legacy_data_dir(current_dir: &Path, legacy_dir: &Path) -> Result<
         }
     }
 
-    // ─── 5. 标记 ───
+    // ─── 5. 文件改动快照 ───
+    // 数据库里的 workspace_snapshots 索引会随 data.db 一起迁移；如果备份文件
+    // 不跟着搬，界面会列出一堆"可回滚"的记录，实际每一条都报备份缺失。
+    let legacy_snapshots = legacy_dir.join("snapshots");
+    if legacy_snapshots.is_dir() {
+        match dir_size(&legacy_snapshots) {
+            Ok(size) if size <= MAX_SNAPSHOTS_COPY_BYTES => {
+                let copied =
+                    copy_dir_recursive(&legacy_snapshots, &current_dir.join("snapshots"))?;
+                report
+                    .copied
+                    .push(format!("snapshots/（{} 个文件）", copied));
+            }
+            Ok(size) => report.notes.push(format!(
+                "旧文件快照有 {:.1} MB，超过自动复制上限，未复制；这些轮次在界面上的回滚会提示备份缺失，如需要请手动拷贝 {}",
+                size as f64 / 1024.0 / 1024.0,
+                legacy_snapshots.display()
+            )),
+            Err(e) => report
+                .notes
+                .push(format!("无法统计旧文件快照大小，未复制：{}", e)),
+        }
+    }
+
+    // ─── 6. 标记 ───
     std::fs::write(
         current_dir.join(MARKER),
         format!(
@@ -277,6 +303,8 @@ mod tests {
         .unwrap();
         std::fs::create_dir_all(dir.join("workspace/notes")).unwrap();
         std::fs::write(dir.join("workspace/notes/a.md"), "笔记").unwrap();
+        std::fs::create_dir_all(dir.join("snapshots/stream-1")).unwrap();
+        std::fs::write(dir.join("snapshots/stream-1/backup.txt"), "旧备份").unwrap();
     }
 
     #[test]
@@ -305,6 +333,11 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(current.join("workspace/notes/a.md")).unwrap(),
             "笔记"
+        );
+        assert_eq!(
+            std::fs::read_to_string(current.join("snapshots/stream-1/backup.txt")).unwrap(),
+            "旧备份",
+            "数据库里的快照索引指向的备份文件必须一起迁移"
         );
         assert!(current.join(MARKER).exists());
 

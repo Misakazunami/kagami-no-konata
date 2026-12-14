@@ -10,6 +10,7 @@ pub mod plan;
 pub mod shell;
 pub mod subagent;
 pub mod web;
+mod web_page;
 
 use std::sync::Arc;
 

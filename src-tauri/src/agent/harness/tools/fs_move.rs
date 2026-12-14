@@ -156,6 +156,15 @@ fn is_cross_device(e: &std::io::Error) -> bool {
 fn copy_any(from: &Path, to: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(from)
         .map_err(|e| anyhow::anyhow!("无法读取 {}：{}", from.display(), e))?;
+    // `fs::copy` 会跟随符号链接读到链接目标。目录里的嵌套链接如果指向工作区
+    // 之外，就会把外部文件（SSH key、配置等）复制进工作区，绕过路径监狱与
+    // 拒绝清单。这里只处理真实文件/目录，任何符号链接都显式拒绝。
+    if metadata.file_type().is_symlink() {
+        anyhow::bail!(
+            "不支持复制/移动符号链接：{}（避免跟随链接读取工作区外的文件）",
+            from.display()
+        );
+    }
     if metadata.is_dir() {
         fs::create_dir_all(to)?;
         for entry in fs::read_dir(from)? {
@@ -941,6 +950,31 @@ mod tests {
         );
         // 复制不动源文件 → 没有备份记录（没有东西被覆盖）
         assert_eq!(fx.snapshots.info(&fx.session_id, "st1").files, 0);
+    }
+
+    /// 目录里的嵌套符号链接不能被 `fs::copy` 跟随：否则会把工作区外的
+    /// 文件复制进来，绕过路径监狱与敏感文件拒绝清单。
+    #[cfg(unix)]
+    #[test]
+    fn copy_refuses_nested_symlink_instead_of_following_it() {
+        let fx = Fixture::new("copysymlink");
+        fx.write("tree/ok.txt", "ok");
+        let outside = std::env::temp_dir().join(format!("konata-outside-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&outside, "top secret").unwrap();
+        std::os::unix::fs::symlink(&outside, fx.dir.join("tree/leak.txt")).unwrap();
+        let cx = fx.ctx();
+
+        let err = block_on(CopyPath.call(
+            json!({"from": "tree", "to": "out", "recursive": true, "create_parents": true}),
+            &cx,
+        ))
+        .unwrap_err();
+        assert!(err.to_string().contains("符号链接"), "{err}");
+        assert!(
+            !fx.dir.join("out/leak.txt").exists(),
+            "不能把链接目标复制进工作区"
+        );
+        let _ = std::fs::remove_file(&outside);
     }
 
     #[test]

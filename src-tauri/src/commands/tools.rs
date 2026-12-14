@@ -1,5 +1,7 @@
 use anyhow::Result;
 use serde_json::Value;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, State, WebviewWindow};
 
 use crate::agent::harness::{
@@ -8,7 +10,7 @@ use crate::agent::harness::{
 use crate::config::types::{
     is_valid_workspace_id, WorkspacePath, WorkspaceRoot, MAX_WORKSPACE_ROOTS,
 };
-use crate::store::chat_store::ToolInvocationRow;
+use crate::store::chat_store::{ChatStore, ToolInvocationRow};
 use crate::AppState;
 
 /// 工具类命令只允许主窗口调用（悬浮窗是纯聊天 surface）
@@ -497,6 +499,47 @@ fn workspace_views(state: &AppState) -> Result<Vec<WorkspaceView>, String> {
         .collect())
 }
 
+/// 启动时检查历史工作区引用，但不根据配置缺项破坏历史数据。
+///
+/// 缺少配置项可能是配置损坏恢复默认值，而非用户主动删除工作区。
+/// 保留会话绑定、快照索引和备份文件，便于恢复配置；这些引用本身已由
+/// reserved_workspace_ids 保留其 id，新增目录不会误复用。只有显式移除
+/// 工作区才退役 id 并清理关联记录。正常快照保留期策略仍有效。
+///
+/// 失败只由调用方记录日志，不能拦住应用启动。
+pub(crate) fn reconcile_workspace_references(
+    config: &crate::config::types::AppConfig,
+    chat_store: &Arc<Mutex<ChatStore>>,
+) -> std::result::Result<(), String> {
+    let valid_ids: HashSet<String> = config
+        .tools
+        .workspaces
+        .iter()
+        .map(|w| w.id.clone())
+        .collect();
+    {
+        let store = chat_store
+            .lock()
+            .map_err(|e| format!("读取数据库失败：{}", e))?;
+        let session_ids = store
+            .dangling_session_workspace_ids(&valid_ids)
+            .map_err(|e| format!("读取会话工作区引用失败：{}", e))?;
+        let snapshot_roots = store
+            .dangling_snapshot_roots(&valid_ids)
+            .map_err(|e| format!("读取快照工作区引用失败：{}", e))?;
+        for id in &session_ids {
+            eprintln!(
+                "[workspace] 会话引用的工作区「{}」未在当前配置中找到；保留绑定，请恢复配置或重新选择工作区",
+                id
+            );
+        }
+        for id in &snapshot_roots {
+            eprintln!("[workspace] 快照引用的工作区「{}」未在当前配置中找到；保留回滚数据，不自动永久清理", id);
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn list_workspaces(
     window: WebviewWindow,
@@ -583,8 +626,12 @@ fn validate_new_root(
     Ok(canonical.display().to_string())
 }
 
-/// 由路径派生一个合法的工作区 id
-fn derive_root_id(path: &std::path::Path, existing: &[WorkspaceRoot]) -> String {
+/// 由路径派生工作区 id，并避开已退役/仍被历史数据引用的 id
+fn derive_root_id_avoiding(
+    path: &std::path::Path,
+    existing: &[WorkspaceRoot],
+    reserved: &HashSet<String>,
+) -> String {
     let base = path
         .file_name()
         .map(|n| n.to_string_lossy().to_ascii_lowercase())
@@ -605,12 +652,15 @@ fn derive_root_id(path: &std::path::Path, existing: &[WorkspaceRoot]) -> String 
     }
     slug.truncate(24);
 
-    if !existing.iter().any(|r| r.id == slug) {
+    let taken = |candidate: &str| {
+        existing.iter().any(|r| r.id == candidate) || reserved.contains(candidate)
+    };
+    if !taken(&slug) {
         return slug;
     }
     for index in 2..100 {
         let candidate = format!("{}-{}", slug, index);
-        if !existing.iter().any(|r| r.id == candidate) {
+        if !taken(&candidate) {
             return candidate;
         }
     }
@@ -637,7 +687,20 @@ pub async fn add_workspace(
     }
 
     let canonical = validate_new_root(&path, &config.tools.workspaces, &data_dir)?;
-    let id = derive_root_id(std::path::Path::new(&canonical), &config.tools.workspaces);
+    let reserved = {
+        let store = state
+            .chat_store
+            .lock()
+            .map_err(|e| format!("读取工作区历史失败：{}", e))?;
+        store
+            .reserved_workspace_ids()
+            .map_err(|e| format!("读取工作区历史失败：{}", e))?
+    };
+    let id = derive_root_id_avoiding(
+        std::path::Path::new(&canonical),
+        &config.tools.workspaces,
+        &reserved,
+    );
     config.tools.workspaces.push(WorkspaceRoot {
         id,
         label: label
@@ -736,7 +799,38 @@ pub async fn remove_workspace(
     // 至少保留一个工作区
     config.tools.ensure_workspaces();
 
-    persist_config(&state, &config)
+    persist_config(&state, &config)?;
+
+    // 配置已落盘后，把这个工作区的历史引用一并清理干净。失败不回滚移除
+    // （否则用户会看到"删不掉"），但必须记录日志；id 已写入退役表，
+    // 即使这里有残留，后续新增工作区也不会复用该 id。
+    let cleanup: std::result::Result<(usize, usize), String> = (|| {
+        let cleared = {
+            let store = state.chat_store.lock().map_err(|e| e.to_string())?;
+            store.retire_workspace_id(&id).map_err(|e| e.to_string())?;
+            store
+                .clear_workspace_bindings(&id)
+                .map_err(|e| e.to_string())?
+        };
+        let snapshots = crate::agent::harness::SnapshotStore::new(
+            &state.app_data_dir,
+            state.chat_store.clone(),
+        );
+        let purged = snapshots.purge_root(&id)?;
+        Ok((cleared, purged))
+    })();
+    match cleanup {
+        Ok((cleared, purged)) => {
+            if cleared > 0 || purged > 0 {
+                eprintln!(
+                    "[workspace] 已移除工作区「{}」：重置 {} 个会话绑定，清理 {} 条旧快照",
+                    id, cleared, purged
+                );
+            }
+        }
+        Err(e) => eprintln!("[workspace] 移除工作区「{}」后清理旧引用失败：{}", id, e),
+    }
+    Ok(())
 }
 
 fn persist_config(
@@ -805,17 +899,33 @@ mod tests {
     fn derive_root_id_slugifies_and_dedupes() {
         let existing = vec![root("notes", "笔记", "D:\\a")];
         assert_eq!(
-            derive_root_id(std::path::Path::new("D:/我的 项目"), &existing),
+            derive_root_id_avoiding(
+                std::path::Path::new("D:/我的 项目"),
+                &existing,
+                &HashSet::new()
+            ),
             "workspace"
         );
         assert_eq!(
-            derive_root_id(std::path::Path::new("D:/Notes"), &existing),
+            derive_root_id_avoiding(std::path::Path::new("D:/Notes"), &existing, &HashSet::new()),
             "notes-2"
         );
         let empty: Vec<WorkspaceRoot> = Vec::new();
         assert_eq!(
-            derive_root_id(std::path::Path::new("D:/MyProject"), &empty),
+            derive_root_id_avoiding(
+                std::path::Path::new("D:/MyProject"),
+                &empty,
+                &HashSet::new()
+            ),
             "myproject"
+        );
+
+        // 已退役/仍被历史数据引用的 id 也不能复用
+        let reserved: HashSet<String> =
+            ["notes", "notes-2"].into_iter().map(String::from).collect();
+        assert_eq!(
+            derive_root_id_avoiding(std::path::Path::new("D:/Notes"), &empty, &reserved),
+            "notes-3"
         );
     }
 
@@ -862,5 +972,68 @@ mod tests {
         assert!(err.contains("应用数据目录"), "{err}");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 配置损坏恢复默认值时，不能把缺失根误当成显式移除并删除回滚数据。
+    #[test]
+    fn reconcile_preserves_workspace_references_when_config_is_missing() {
+        let dir =
+            std::env::temp_dir().join(format!("konata-ws-reconcile-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = crate::store::db::init_db(&dir).unwrap();
+        let chat_store = Arc::new(Mutex::new(ChatStore::new(conn)));
+        let session = chat_store
+            .lock()
+            .unwrap()
+            .create_session(
+                "konata-default",
+                "旧任务",
+                Some("task"),
+                Some("work"),
+                Some("ghost"),
+            )
+            .unwrap();
+        chat_store
+            .lock()
+            .unwrap()
+            .record_snapshot(&crate::store::chat_store::SnapshotRow {
+                id: "row-1".to_string(),
+                session_id: session.id.clone(),
+                stream_id: "stream-1".to_string(),
+                root_id: "ghost".to_string(),
+                rel_path: "a.txt".to_string(),
+                backup_name: "ghost.bak".to_string(),
+                bytes: 1,
+                created_at: "2026-01-01T00:00:00+00:00".to_string(),
+            })
+            .unwrap();
+        let backup_dir = dir.join("snapshots").join("stream-1");
+        std::fs::create_dir_all(&backup_dir).unwrap();
+        std::fs::write(backup_dir.join("ghost.bak"), "old").unwrap();
+
+        let config = crate::config::types::AppConfig::default();
+        reconcile_workspace_references(&config, &chat_store).unwrap();
+
+        let store = chat_store.lock().unwrap();
+        assert!(
+            store
+                .get_session(&session.id)
+                .unwrap()
+                .workspace_id
+                .as_deref()
+                == Some("ghost"),
+            "配置缺失不应破坏原会话绑定"
+        );
+        assert!(
+            store.list_snapshots("stream-1").unwrap().len() == 1,
+            "配置缺失不应删除快照索引"
+        );
+        assert!(
+            backup_dir.join("ghost.bak").exists(),
+            "必须保留备份以便恢复配置后回滚"
+        );
+        assert!(store.reserved_workspace_ids().unwrap().contains("ghost"));
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

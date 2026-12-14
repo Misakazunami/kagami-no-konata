@@ -51,6 +51,12 @@ pub struct Resolved {
 #[derive(Clone)]
 pub struct WorkspaceSet {
     roots: Vec<Root>,
+    /// 本集合实际用于解析相对路径的“默认根”
+    ///
+    /// 任务会话绑定了某个工作区时，需要让该轮的无前缀相对路径落到绑定目录，
+    /// 但**不能**改写根目录的 id：快照索引与回滚都靠真实 id 定位文件。
+    /// 这里只记录一个优先级覆盖，根的身份（id/label/路径）保持不变。
+    preferred_default: Option<String>,
     deny: GlobSet,
     deny_patterns: Vec<String>,
     /// 应用自身数据目录（已规范化）
@@ -98,6 +104,7 @@ impl WorkspaceSet {
 
         Self {
             roots,
+            preferred_default: None,
             deny: build_globset(&deny_patterns),
             deny_patterns,
             app_data_dir,
@@ -124,10 +131,24 @@ impl WorkspaceSet {
     }
 
     pub fn default_root(&self) -> Option<&Root> {
-        self.roots
-            .iter()
-            .find(|r| r.is_default)
+        self.preferred_default
+            .as_deref()
+            .and_then(|id| self.get(id))
+            .or_else(|| self.roots.iter().find(|r| r.is_default))
             .or_else(|| self.roots.first())
+    }
+
+    /// 让某个已注册根成为相对路径的默认目标（保留其真实 id）
+    ///
+    /// 只影响 `default_root` / `default_path` / 相对路径寻址；
+    /// `list()` 中的 `is_default` 仍表示配置里真正的默认工作区。
+    pub fn set_preferred_default(&mut self, root_id: &str) -> bool {
+        if let Some(root) = self.roots.iter().find(|r| r.id == root_id) {
+            self.preferred_default = (!root.is_default).then(|| root.id.clone());
+            true
+        } else {
+            false
+        }
     }
 
     pub fn default_path(&self) -> PathBuf {
@@ -430,6 +451,42 @@ fn canonicalize_within(root: &Path, candidate: &Path) -> Result<(PathBuf, bool),
         return Ok((canon, true));
     }
 
+    // A dangling symlink is not followed by exists()/canonicalize(), but a child
+    // process can still follow it when creating the target. Resolve every existing
+    // component with symlink_metadata/read_link before walking the missing tail.
+    let relative = candidate
+        .strip_prefix(root)
+        .map_err(|_| "路径越出工作区".to_string())?;
+    let mut probe = root.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err("路径包含工作区之外的组件".to_string());
+        };
+        probe.push(name);
+        let metadata = match std::fs::symlink_metadata(&probe) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("无法检查路径 {}：{}", probe.display(), error)),
+        };
+        if metadata.file_type().is_symlink() {
+            let target = std::fs::read_link(&probe)
+                .map_err(|error| format!("无法读取符号链接 {}：{}", probe.display(), error))?;
+            let resolved = if target.is_absolute() {
+                target
+            } else {
+                probe.parent().unwrap_or(root).join(target)
+            };
+            let normalized = lexical_normalize(&resolved);
+            if !normalized.starts_with(root) {
+                return Err(format!(
+                    "路径越出工作区（符号链接指向外部）：{} → {}",
+                    probe.display(),
+                    normalized.display()
+                ));
+            }
+        }
+    }
+
     let mut existing = candidate.to_path_buf();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     while let Some(parent) = existing.parent() {
@@ -559,6 +616,21 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_target_outside_root_is_rejected() {
+        let tmp = TempDir::new("dangling-symlink");
+        let root = tmp.path().join("workspace");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(outside.join("new-file"), root.join("escape")).unwrap();
+        let cfg = ToolConfig::with_single_root(&root, true, "测试");
+        let set = WorkspaceSet::from_config(&cfg, &root);
+        let err = set.resolve_writable("escape").unwrap_err();
+        assert!(err.contains("符号链接指向外部"), "{err}");
+    }
+
     #[test]
     fn absolute_path_outside_root_is_rejected() {
         let tmp = TempDir::new("abs");
@@ -613,6 +685,55 @@ mod tests {
         assert!(set.resolve_writable("notes:todo.md").is_err());
         // 默认根可写
         assert!(set.resolve_writable("todo.md").is_ok());
+    }
+
+    #[test]
+    fn preferred_default_changes_relative_target_without_rewriting_root_ids() {
+        let a = TempDir::new("pref-a");
+        let b = TempDir::new("pref-b");
+        std::fs::create_dir_all(a.path().join("only-a")).unwrap();
+        std::fs::write(a.path().join("same.txt"), "from-default").unwrap();
+        std::fs::write(b.path().join("same.txt"), "from-notes").unwrap();
+
+        let cfg = ToolConfig::with_roots(vec![
+            WorkspaceRoot {
+                id: "default".to_string(),
+                label: "默认".to_string(),
+                path: WorkspacePath::Absolute(a.path().display().to_string()),
+                writable: true,
+            },
+            WorkspaceRoot {
+                id: "notes".to_string(),
+                label: "笔记".to_string(),
+                path: WorkspacePath::Absolute(b.path().display().to_string()),
+                writable: true,
+            },
+        ]);
+        let mut set = WorkspaceSet::from_config(&cfg, a.path());
+        assert_eq!(set.resolve("same.txt").unwrap().root_id, "default");
+
+        assert!(set.set_preferred_default("notes"));
+        let relative = set.resolve("same.txt").unwrap();
+        assert_eq!(relative.root_id, "notes", "相对路径应落到绑定的工作区");
+        assert_eq!(
+            std::fs::read_to_string(&relative.abs_path).unwrap(),
+            "from-notes"
+        );
+        // 其它根的显式寻址与并列资源必须继续可用
+        let explicit = set.resolve("default:same.txt").unwrap();
+        assert_eq!(explicit.root_id, "default");
+        assert_eq!(
+            std::fs::read_to_string(&explicit.abs_path).unwrap(),
+            "from-default"
+        );
+        assert!(set.resolve("only-a").is_ok());
+
+        // 不存在的根不应改变默认目标
+        assert!(!set.set_preferred_default("ghost"));
+        assert_eq!(set.resolve("same.txt").unwrap().root_id, "notes");
+        // 切回真正的默认根后覆盖清除
+        assert!(set.set_preferred_default("default"));
+        assert_eq!(set.resolve("same.txt").unwrap().root_id, "default");
     }
 
     #[test]

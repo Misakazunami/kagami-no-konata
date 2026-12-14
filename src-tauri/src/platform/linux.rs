@@ -289,7 +289,7 @@ pub fn apply_startup_env() {
     // 高级 opt-in：Wayland 用户如果更在意窗口定位/键鼠，可以强制走 XWayland。
     // 不默认开启，避免 HiDPI 模糊和原生 Wayland 应用截图失败。
     if session == SessionType::Wayland
-        && std::env::var_os("KONATA_FORCE_X11").is_some()
+        && env_flag(std::env::var_os("KONATA_FORCE_X11").as_deref())
         && std::env::var_os("DISPLAY").is_some()
         && std::env::var_os("GDK_BACKEND").is_none()
     {

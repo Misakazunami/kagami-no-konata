@@ -41,14 +41,21 @@ export function PersonaEditor() {
 
   const dirty = selectedId !== null && yamlContent !== savedYaml;
 
-  const loadPersonas = async () => {
+  /**
+   * 拉取人格列表
+   *
+   * `assumeNoSelection = true` 用于"刚删除当前选中项"：此时 state 里的
+   * `selectedId` 还是旧值（闭包未更新），不显式告知就会跳过自动选中剩余项，
+   * 编辑器停在空白状态。
+   */
+  const loadPersonas = async (assumeNoSelection = false) => {
     setListStatus("loading");
     setListError(null);
     try {
       const list = await invoke<PersonaSummary[]>("list_personas");
       setPersonas(list);
       setListStatus("ready");
-      if (list.length > 0 && !selectedId) {
+      if (list.length > 0 && (assumeNoSelection || !selectedId)) {
         await selectPersona(list[0].id);
       }
     } catch (e) {
@@ -132,14 +139,15 @@ export function PersonaEditor() {
 
   const doDelete = async (target: { id: string }) => {
     await invoke("delete_persona", { personaId: target.id });
-    if (selectedId === target.id) {
+    const wasSelected = selectedId === target.id;
+    if (wasSelected) {
       setSelectedId(null);
       setYamlContent("");
       setSavedYaml("");
       setLoadError(null);
     }
     pushToast("已删除人格", "success");
-    await loadPersonas();
+    await loadPersonas(wasSelected);
   };
 
   // 新建人格

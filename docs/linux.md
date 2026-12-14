@@ -37,9 +37,9 @@ sudo apt-get install -y \
 
 还需要：
 
-- Node.js 20.19+ 或 22.12+（推荐 22 LTS）
-- pnpm
-- Rust 1.87+
+- Node.js 22.12+（CI 使用 22）
+- pnpm（CI 使用 12）
+- Rust stable（与 CI 一致，不在此声明最低版本）
 
 ## 构建
 
@@ -346,7 +346,7 @@ sudo apt-get install fonts-noto-cjk
 
 ## Wayland 后续计划（P3）
 
-P3 采用运行时 opt-in + 能力探测，默认关闭；重型/实验依赖按需 feature gate。X11 仍是正式支持基线。
+P3 采用运行时显式 opt-in + 能力探测，默认关闭；目前不提供 Cargo feature 开关，相关 Linux 目标依赖会随构建一起编译，由环境变量在运行时启用或关闭。X11 仍是正式支持基线。
 
 - **截图（P3.1，已实现，实验）**：`KONATA_WAYLAND_SCREENSHOT=1` 启用只读截图，新增 `look_at_screen` 工具；只解决“看”，不解决键鼠注入。需要 XWayland 与 DBus 会话，首次可能要求系统授权。
 - **全局快捷键（P3.2，已实现，实验）**：`KONATA_WAYLAND_GLOBAL_SHORTCUTS=1` 启用 `org.freedesktop.portal.GlobalShortcuts`；绑定成功后才把能力标为可用，失败/取消/会话关闭都会明确提示。
@@ -354,5 +354,3 @@ P3 采用运行时 opt-in + 能力探测，默认关闭；重型/实验依赖按
 - **键鼠注入（P3.4，已实现，实验）**：`KONATA_WAYLAND_INPUT=1` 通过 XDG RemoteDesktop + libei/EIS 注入键鼠；仅输入、不支持窗口激活，没有截图时禁止鼠标点击，审批不可被 AUTO 绕过。
 
 P3.1–P3.4 依赖 Linux 实机验证，当前版本不会做“看起来成功”的降级。GNOME / KDE Wayland 与 Sway 的实际门户支持情况仍需在对应实机上验证。
-
-

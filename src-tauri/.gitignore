@@ -11,3 +11,10 @@ WebView2Loader.dll
 
 # 本地 Cargo 配置目录（镜像 / 凭据因环境而异，不随仓库发布）
 /.cargo/
+
+# 从构建输出手动复制过来的本地运行数据
+/config.json
+/config.json.corrupt.*
+/workspace/
+/snapshots/
+/.legacy-data-migrated

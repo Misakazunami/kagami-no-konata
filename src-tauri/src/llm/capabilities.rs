@@ -54,6 +54,29 @@ pub fn provider_supports_thinking(provider: &LlmProvider, model: &str) -> bool {
     supports_thinking(model)
 }
 
+/// 是否是 OpenAI 官方推理模型（o1/o3/o4 家族与 gpt-5 家族）
+///
+/// 识别范围刻意只覆盖 OpenAI 的命名，不把 DeepSeek-R1 / QwQ 等第三方模型
+/// 一并算入：不同 OpenAI 兼容网关对 `temperature` / `max_completion_tokens`
+/// 的支持程度不同，贸然改写可能把原本可用的请求改成 400。
+///
+/// 兼容带提供商前缀的写法（如 `openai/o3-mini`）：只看最后一段。
+/// 只按完整家族名匹配，避免把 `o10`、`gpt-50` 之类的名字误判。
+pub fn is_openai_reasoning_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(lower.as_str()).trim();
+    if base.is_empty() {
+        return false;
+    }
+    let family = |prefix: &str| {
+        base == prefix
+            || base
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('.'))
+    };
+    family("o1") || family("o3") || family("o4") || family("gpt-5")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,5 +157,54 @@ mod tests {
             &provider,
             "another-private-model"
         ));
+    }
+
+    #[test]
+    fn detects_openai_native_reasoning_models() {
+        for model in [
+            "o1",
+            "o1-mini",
+            "o1-preview",
+            "o1-2024-12-17",
+            "o3",
+            "o3-mini",
+            "o3-pro",
+            "o4-mini",
+            "gpt-5",
+            "gpt-5-mini",
+            "gpt-5-nano",
+            "gpt-5.1",
+            "gpt-5-codex",
+            "openai/o3-mini",
+            "OpenAI/GPT-5",
+        ] {
+            assert!(
+                is_openai_reasoning_model(model),
+                "{model} 应识别为 OpenAI 原生推理模型"
+            );
+        }
+
+        // 这些不是 OpenAI 原生推理模型；不能因此丢掉 temperature / max_tokens
+        for model in [
+            "gpt-4o",
+            "gpt-4o-mini",
+            "gpt-4.1",
+            "gpt-5o",
+            "gpt-50",
+            "o10",
+            "o1x",
+            "o3mini",
+            "deepseek-reasoner",
+            "deepseek-r1",
+            "qwq-32b",
+            "qwen3-32b",
+            "claude-4-sonnet",
+            "",
+        ] {
+            assert!(
+                !is_openai_reasoning_model(model),
+                "{model} 不应被误判为 OpenAI 原生推理模型"
+            );
+        }
     }
 }

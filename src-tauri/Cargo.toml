@@ -32,6 +32,8 @@ futures = "0.3"
 async-trait = "0.1"
 bytes = "1"
 regex = "1"
+scraper = "0.24"
+encoding_rs = "0.8"
 globset = "0.4.20"
 walkdir = "2.5.0"
 enigo = "0.2"
@@ -78,4 +80,3 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
-

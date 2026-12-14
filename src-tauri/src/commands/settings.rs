@@ -240,23 +240,37 @@ pub async fn set_active_provider(
     Ok(())
 }
 
-/// 设置活跃提供商的当前模型
+/// 设置指定提供商的当前模型
+///
+/// `provider_id` 省略时沿用旧语义（活跃提供商），保留对旧前端的兼容。
 #[tauri::command]
 pub async fn set_active_model(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
+    provider_id: Option<String>,
     model_id: String,
 ) -> Result<(), String> {
     let model_id = model_id.trim().to_string();
     if model_id.is_empty() {
         return Err("模型 ID 不能为空".to_string());
     }
+    let provider_id = provider_id
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty());
 
     mutate_config(&state, move |config| {
-        let provider = config
-            .llm
-            .active_provider_mut()
-            .ok_or("当前没有可用的提供商")?;
+        let provider = match provider_id.as_deref() {
+            Some(id) => config
+                .llm
+                .providers
+                .iter_mut()
+                .find(|p| p.id == id)
+                .ok_or("提供商不存在")?,
+            None => config
+                .llm
+                .active_provider_mut()
+                .ok_or("当前没有可用的提供商")?,
+        };
         provider.model = model_id.clone();
         if !provider.enabled_models.contains(&model_id) {
             provider.enabled_models.push(model_id);

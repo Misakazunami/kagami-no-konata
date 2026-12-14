@@ -51,10 +51,14 @@ export function useFocusTrap(
       const first = nodes[0];
       const last = nodes[nodes.length - 1];
       const focused = document.activeElement;
-      if (
-        event.shiftKey &&
-        (focused === first || focused === container || !container.contains(focused))
-      ) {
+      // 焦点可能落在弹窗外的 body / 背后控件上（例如点了不可聚焦的文本）：
+      // 监听必须挂在 document 上才能在那种情况下接管 Tab。
+      if (!container.contains(focused)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+        return;
+      }
+      if (event.shiftKey && (focused === first || focused === container)) {
         event.preventDefault();
         last.focus();
       } else if (!event.shiftKey && focused === last) {
@@ -63,9 +67,9 @@ export function useFocusTrap(
       }
     };
 
-    container.addEventListener("keydown", onKeyDown);
+    document.addEventListener("keydown", onKeyDown, true);
     return () => {
-      container.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("keydown", onKeyDown, true);
       previous?.focus?.();
     };
   }, [active, containerRef, options?.initialFocusSelector]);

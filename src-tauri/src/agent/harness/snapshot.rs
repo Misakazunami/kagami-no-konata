@@ -98,6 +98,100 @@ impl SnapshotStore {
         })
     }
 
+    /// Snapshot backup_name is persisted data, not a trusted path component.
+    /// Accept only a single ordinary filename so a corrupt database row cannot
+    /// make restore/prune/purge operate outside its stream directory.
+    fn backup_path(&self, stream_id: &str, backup_name: &str) -> std::io::Result<PathBuf> {
+        let name = Path::new(backup_name);
+        let mut components = name.components();
+        if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+            || components.next().is_some()
+            || backup_name.is_empty()
+            || backup_name.contains(['/', '\\', ':'])
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "快照备份名不是单个文件名",
+            ));
+        }
+        let dir = self.stream_dir(stream_id);
+        let path = dir.join(name);
+        if path.parent() != Some(dir.as_path()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "快照备份路径越出 stream 目录",
+            ));
+        }
+        // Neither the snapshots directory nor a stream may be redirected through
+        // a symlink/junction. Check before canonicalizing, including dangling links.
+        for directory in [&self.base, &dir] {
+            match fs::symlink_metadata(directory) {
+                Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "快照目录不是安全的真实目录",
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(path),
+                Err(error) => return Err(error),
+            }
+        }
+        let canonical_base = fs::canonicalize(&self.base)?;
+        let canonical_dir = fs::canonicalize(&dir)?;
+        if canonical_dir.parent() != Some(canonical_base.as_path()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "快照 stream 目录越出备份根",
+            ));
+        }
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink()
+                    || !metadata.is_file()
+                    || fs::canonicalize(&path)?.parent() != Some(canonical_dir.as_path())
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "快照备份不是安全的真实文件",
+                    ));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        Ok(path)
+    }
+
+    /// Cleanup callers already removed the row transactionally; put failed rows
+    /// back so a later prune/purge can retry instead of leaking untracked files.
+    fn preserve_failed_cleanup(
+        &self,
+        row: &SnapshotRow,
+        error: &std::io::Error,
+    ) -> Result<(), String> {
+        eprintln!(
+            "[snapshot] 备份清理失败，保留索引等待重试（{} / {}）：{}",
+            row.stream_id, row.backup_name, error
+        );
+        let store = self
+            .store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        store
+            .record_snapshot(row)
+            .map_err(|e| format!("恢复清理失败的备份索引失败：{}", e))
+    }
+
+    fn remove_backup(&self, row: &SnapshotRow) -> std::io::Result<()> {
+        let path = self.backup_path(&row.stream_id, &row.backup_name)?;
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     /// 备份一个文件（**必须在改动之前调用**）
     ///
     /// `rel` 是相对工作区根的路径，回滚时靠它拼回原位置。
@@ -167,7 +261,8 @@ impl SnapshotStore {
                 row.root_id == root_id
                     && row.rel_path == rel_str
                     // 备份文件已被外部清理时不算数，否则会留下"看似可回滚、实际 missing"的记录
-                    && dir.join(&row.backup_name).is_file()
+                    && self.backup_path(stream_id, &row.backup_name)
+                        .is_ok_and(|path| path.is_file())
             });
             if already_backed_up {
                 return Capture::Captured { bytes: 0 };
@@ -190,7 +285,14 @@ impl SnapshotStore {
             };
         }
         let backup_name = format!("{}-{}", Uuid::new_v4(), sanitize_name(abs));
-        let backup_path = dir.join(&backup_name);
+        let backup_path = match self.backup_path(stream_id, &backup_name) {
+            Ok(path) => path,
+            Err(error) => {
+                return Capture::Skipped {
+                    reason: format!("备份路径不安全：{}", error),
+                }
+            }
+        };
         let copied = match fs::copy(abs, &backup_path) {
             Ok(copied) => copied,
             Err(e) => {
@@ -305,7 +407,15 @@ impl SnapshotStore {
                     .push(format!("{}：备份不属于当前会话，已跳过", row.rel_path));
                 continue;
             }
-            let backup_path = self.stream_dir(stream_id).join(&row.backup_name);
+            let backup_path = match self.backup_path(stream_id, &row.backup_name) {
+                Ok(path) => path,
+                Err(error) => {
+                    report
+                        .errors
+                        .push(format!("{}：快照备份路径无效：{}", row.rel_path, error));
+                    continue;
+                }
+            };
             if !backup_path.is_file() {
                 report.missing += 1;
                 continue;
@@ -357,30 +467,112 @@ impl SnapshotStore {
         removed
     }
 
-    /// 清理过期备份（索引 + 磁盘文件）
+    /// 彻底清理某个工作区根对应的全部备份（索引行 + 磁盘文件）
     ///
-    /// 返回被清理的 stream 数量。启动时调用一次即可。
-    pub fn prune(&self, keep_days: i64) -> usize {
-        let expired = match self.store.lock() {
-            Ok(store) => store.prune_snapshots(keep_days),
-            Err(poisoned) => poisoned.into_inner().prune_snapshots(keep_days),
+    /// 工作区被移除后旧快照不再可能还原到正确位置，继续保留只会让界面
+    /// 显示永远失败的回滚记录，或者在 id 被复用时把旧文件还原到新目录。
+    /// 只删除 `root_id` 命中的行；同一 stream 里其它工作区的备份保持不动。
+    pub fn purge_root(&self, root_id: &str) -> std::result::Result<usize, String> {
+        let rows = {
+            let store = self
+                .store
+                .lock()
+                .map_err(|e| format!("读取备份索引失败：{}", e))?;
+            store
+                .take_snapshots_for_root(root_id)
+                .map_err(|e| format!("清理备份索引失败：{}", e))?
         };
-        let streams = match expired {
-            Ok(streams) => streams,
-            Err(e) => {
-                eprintln!("[snapshot] 清理过期备份失败：{}", e);
-                return 0;
+
+        let mut affected_streams: HashSet<String> = HashSet::new();
+        let mut removed = 0;
+        for row in &rows {
+            affected_streams.insert(row.stream_id.clone());
+            match self.remove_backup(row) {
+                Ok(()) => removed += 1,
+                Err(error) => self.preserve_failed_cleanup(row, &error)?,
             }
-        };
-        for stream in &streams {
+        }
+
+        for stream in &affected_streams {
+            let still_has_rows = match self.store.lock() {
+                Ok(store) => store
+                    .list_snapshots(stream)
+                    .map(|rows| !rows.is_empty())
+                    // 读不到索引时保守保留目录
+                    .unwrap_or(true),
+                Err(poisoned) => poisoned
+                    .into_inner()
+                    .list_snapshots(stream)
+                    .map(|rows| !rows.is_empty())
+                    .unwrap_or(true),
+            };
+            if still_has_rows {
+                continue;
+            }
             let dir = self.stream_dir(stream);
-            if let Err(e) = fs::remove_dir_all(&dir) {
+            if let Err(e) = fs::remove_dir(&dir) {
                 if e.kind() != std::io::ErrorKind::NotFound {
                     eprintln!("[snapshot] 删除备份目录失败 {}：{}", dir.display(), e);
                 }
             }
         }
-        streams.len()
+        Ok(removed)
+    }
+
+    /// 清理过期备份（索引 + 磁盘文件）
+    ///
+    /// 返回因此被彻底清空的 stream 数量（只删掉部分过期行时不计）。
+    /// 启动时调用一次即可。
+    pub fn prune(&self, keep_days: i64) -> usize {
+        let expired = match self.store.lock() {
+            Ok(store) => store.prune_snapshots(keep_days),
+            Err(poisoned) => poisoned.into_inner().prune_snapshots(keep_days),
+        };
+        let expired = match expired {
+            Ok(rows) => rows,
+            Err(e) => {
+                eprintln!("[snapshot] 清理过期备份失败：{}", e);
+                return 0;
+            }
+        };
+        // 先删每一行对应的磁盘文件；仍保留其它行的 stream 目录不能整目录删
+        let mut affected_streams: HashSet<String> = HashSet::new();
+        for row in &expired {
+            affected_streams.insert(row.stream_id.clone());
+            if let Err(error) = self.remove_backup(row) {
+                if let Err(error) = self.preserve_failed_cleanup(row, &error) {
+                    eprintln!("[snapshot] {}", error);
+                }
+            }
+        }
+
+        let mut pruned_streams = 0usize;
+        for stream in &affected_streams {
+            let still_has_rows = match self.store.lock() {
+                Ok(store) => store
+                    .list_snapshots(stream)
+                    .map(|rows| !rows.is_empty())
+                    // 读不到索引时保守保留目录，避免误删仍可用的备份
+                    .unwrap_or(true),
+                Err(poisoned) => poisoned
+                    .into_inner()
+                    .list_snapshots(stream)
+                    .map(|rows| !rows.is_empty())
+                    .unwrap_or(true),
+            };
+            if still_has_rows {
+                continue;
+            }
+            let dir = self.stream_dir(stream);
+            if let Err(e) = fs::remove_dir(&dir) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("[snapshot] 删除备份目录失败 {}：{}", dir.display(), e);
+                }
+            } else {
+                pruned_streams += 1;
+            }
+        }
+        pruned_streams
     }
 }
 
@@ -670,6 +862,245 @@ mod tests {
             .restore(&fx.stream_id, &fx.session_id, &fx.workspaces);
         assert_eq!(report.restored, 0);
         assert_eq!(report.missing, 1, "{report:?}");
+    }
+
+    #[test]
+    fn purge_root_removes_only_that_roots_backups() {
+        let fx = Fixture::new("purge-root");
+        let dir = fx.snapshots.stream_dir(&fx.stream_id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let notes_backup = "notes.bak";
+        let default_backup = "default.bak";
+        std::fs::write(dir.join(notes_backup), "note").unwrap();
+        std::fs::write(dir.join(default_backup), "default").unwrap();
+        {
+            let store = fx.snapshots.store.lock().unwrap();
+            for (id, root, backup) in [
+                ("row-notes", "notes", notes_backup),
+                ("row-default", "default", default_backup),
+            ] {
+                store
+                    .record_snapshot(&SnapshotRow {
+                        id: id.to_string(),
+                        session_id: fx.session_id.clone(),
+                        stream_id: fx.stream_id.clone(),
+                        root_id: root.to_string(),
+                        rel_path: "a.txt".to_string(),
+                        backup_name: backup.to_string(),
+                        bytes: 1,
+                        created_at: "2026-01-01T00:00:00+00:00".to_string(),
+                    })
+                    .unwrap();
+            }
+        }
+
+        assert_eq!(fx.snapshots.purge_root("notes").unwrap(), 1);
+        assert!(!dir.join(notes_backup).exists());
+        assert!(
+            dir.join(default_backup).exists(),
+            "其它工作区的备份必须保留"
+        );
+        let rows = fx
+            .snapshots
+            .store
+            .lock()
+            .unwrap()
+            .list_snapshots(&fx.stream_id)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].root_id, "default");
+        assert!(dir.exists(), "同一 stream 还有其它根的行，目录不能整删");
+    }
+
+    #[test]
+    fn corrupt_backup_name_cannot_escape_stream_directory() {
+        let fx = Fixture::new("bad-backup-name");
+        let outside = fx.dir.join("important.txt");
+        std::fs::write(&outside, "keep me").unwrap();
+        {
+            let store = fx.snapshots.store.lock().unwrap();
+            store
+                .record_snapshot(&SnapshotRow {
+                    id: "bad-row".into(),
+                    session_id: fx.session_id.clone(),
+                    stream_id: fx.stream_id.clone(),
+                    root_id: "default".into(),
+                    rel_path: "a.txt".into(),
+                    backup_name: "../important.txt".into(),
+                    bytes: 7,
+                    created_at: "2026-01-01T00:00:00+00:00".into(),
+                })
+                .unwrap();
+        }
+        assert!(fx
+            .snapshots
+            .backup_path(&fx.stream_id, "../important.txt")
+            .is_err());
+        let report = fx
+            .snapshots
+            .restore(&fx.stream_id, &fx.session_id, &fx.workspaces);
+        assert_eq!(report.restored, 0);
+        assert!(!report.errors.is_empty());
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep me");
+    }
+
+    #[test]
+    fn failed_purge_and_prune_keep_retry_rows_and_untracked_files() {
+        let fx = Fixture::new("cleanup-retry");
+        let dir = fx.snapshots.stream_dir(&fx.stream_id);
+        fs::create_dir_all(dir.join("not-a-file.bak")).unwrap();
+        fs::write(dir.join("untracked.bak"), "must stay").unwrap();
+        let outside = fx.dir.join("important.txt");
+        fs::write(&outside, "outside").unwrap();
+        for (id, backup) in [
+            ("directory-row", "not-a-file.bak"),
+            ("bad-name-row", "../../important.txt"),
+        ] {
+            fx.snapshots
+                .store
+                .lock()
+                .unwrap()
+                .record_snapshot(&SnapshotRow {
+                    id: id.into(),
+                    session_id: fx.session_id.clone(),
+                    stream_id: fx.stream_id.clone(),
+                    root_id: "default".into(),
+                    rel_path: "a.txt".into(),
+                    backup_name: backup.into(),
+                    bytes: 1,
+                    created_at: "2026-01-01T00:00:00+00:00".into(),
+                })
+                .unwrap();
+        }
+        assert_eq!(fx.snapshots.purge_root("default").unwrap(), 0);
+        assert_eq!(
+            fx.snapshots
+                .store
+                .lock()
+                .unwrap()
+                .list_snapshots(&fx.stream_id)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(fx.snapshots.prune(1), 0);
+        assert_eq!(
+            fx.snapshots
+                .store
+                .lock()
+                .unwrap()
+                .list_snapshots(&fx.stream_id)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(dir.join("not-a-file.bak").is_dir());
+        assert_eq!(
+            fs::read_to_string(dir.join("untracked.bak")).unwrap(),
+            "must stay"
+        );
+        assert_eq!(fs::read_to_string(outside).unwrap(), "outside");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_file_and_stream_symlinks_are_rejected_without_touching_targets() {
+        let fx = Fixture::new("symlink-backup");
+        let dir = fx.snapshots.stream_dir(&fx.stream_id);
+        fs::create_dir_all(&dir).unwrap();
+        let outside = fx.dir.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.bak"), "keep").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.bak"), dir.join("link.bak")).unwrap();
+        assert!(fx.snapshots.backup_path(&fx.stream_id, "link.bak").is_err());
+        std::os::unix::fs::symlink(&outside, fx.snapshots.stream_dir("linked-stream")).unwrap();
+        assert!(fx
+            .snapshots
+            .backup_path("linked-stream", "secret.bak")
+            .is_err());
+        let row = SnapshotRow {
+            id: "link-row".into(),
+            session_id: fx.session_id.clone(),
+            stream_id: fx.stream_id.clone(),
+            root_id: "default".into(),
+            rel_path: "a.txt".into(),
+            backup_name: "link.bak".into(),
+            bytes: 4,
+            created_at: "2026-01-01T00:00:00+00:00".into(),
+        };
+        fx.snapshots
+            .store
+            .lock()
+            .unwrap()
+            .record_snapshot(&row)
+            .unwrap();
+        assert_eq!(fx.snapshots.purge_root("default").unwrap(), 0);
+        assert_eq!(fx.snapshots.prune(1), 0);
+        assert_eq!(
+            fx.snapshots
+                .store
+                .lock()
+                .unwrap()
+                .list_snapshots(&fx.stream_id)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("secret.bak")).unwrap(),
+            "keep"
+        );
+    }
+
+    #[test]
+    fn prune_keeps_recent_rows_of_the_same_stream() {
+        let fx = Fixture::new("prune-partial");
+        let (rel_old, _) = fx.rel("old.txt");
+        let (rel_new, _) = fx.rel("new.txt");
+        let dir = fx.snapshots.stream_dir(&fx.stream_id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old_backup = "old.bak";
+        let new_backup = "new.bak";
+        std::fs::write(dir.join(old_backup), "old").unwrap();
+        std::fs::write(dir.join(new_backup), "new").unwrap();
+        {
+            let store = fx.snapshots.store.lock().unwrap();
+            let now = chrono::Utc::now();
+            for (id, rel, backup, at) in [
+                (
+                    "old-row",
+                    rel_old.to_string_lossy().to_string(),
+                    old_backup,
+                    (now - chrono::Duration::days(2)).to_rfc3339(),
+                ),
+                (
+                    "new-row",
+                    rel_new.to_string_lossy().to_string(),
+                    new_backup,
+                    now.to_rfc3339(),
+                ),
+            ] {
+                store
+                    .record_snapshot(&SnapshotRow {
+                        id: id.to_string(),
+                        session_id: fx.session_id.clone(),
+                        stream_id: fx.stream_id.clone(),
+                        root_id: "default".to_string(),
+                        rel_path: rel,
+                        backup_name: backup.to_string(),
+                        bytes: 3,
+                        created_at: at,
+                    })
+                    .unwrap();
+            }
+        }
+
+        // 只过期了同一 stream 里的一条：另一条必须保留，stream 目录也不能整删
+        let pruned = fx.snapshots.prune(1);
+        assert_eq!(pruned, 0, "stream 仍有未过期备份，不应计为清空");
+        assert!(!dir.join(old_backup).exists(), "过期备份文件应删除");
+        assert!(dir.join(new_backup).exists(), "未过期备份文件必须保留");
+        assert_eq!(fx.snapshots.info(&fx.session_id, &fx.stream_id).files, 1);
     }
 
     #[test]

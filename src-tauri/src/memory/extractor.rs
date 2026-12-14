@@ -26,6 +26,7 @@ impl MemoryExtractor {
     /// 从对话中提取记忆（参考已有记忆去重）
     pub async fn extract(
         llm_provider: &crate::config::types::LlmProvider,
+        embedding_provider: &crate::config::types::LlmProvider,
         messages: &[Message],
         session_id: &str,
         existing_memories: &[MemoryEntry],
@@ -130,10 +131,11 @@ impl MemoryExtractor {
             planned.push((fact, reuse));
         }
 
+        let embedding_proxy = LlmProxy::new(embedding_provider);
         let embeddings = if need_embed.is_empty() {
             Vec::new()
         } else {
-            match proxy.embed(need_embed).await {
+            match embedding_proxy.embed(need_embed).await {
                 Ok(v) => v,
                 Err(e) => {
                     // 绝不把"没有向量"的记忆写进库：它们不会被检索到（数据黑洞），

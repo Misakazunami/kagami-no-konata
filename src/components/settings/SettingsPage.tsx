@@ -165,7 +165,7 @@ interface McpServerStatus {
 }
 
 const SEARCH_PROVIDER_HINT: Record<SearchProvider, string> = {
-  searxng: "自建 SearXNG：填你自己的实例地址（数据不出你的机器，推荐）",
+  searxng: "自建 SearXNG：填自己的实例地址；实例仍可能向上游搜索引擎发送查询，并非完全离线",
   tavily: "Tavily：留空端点用官方地址，必须填 API Key",
   brave: "Brave Search：留空端点用官方地址，必须填 API Key",
 };
@@ -281,6 +281,38 @@ function parseOptionalClamped(raw: string, min: number, max: number): number | n
   return Math.min(max, Math.max(min, value));
 }
 
+/** 设置只保存裸域名；完整 HTTP(S) URL 可粘贴后提取 hostname，不保存路径或端口。 */
+function normalizeWebDomain(raw: string): string {
+  const input = raw.trim();
+  if (!input || /[\s\\*]/u.test(input)) {
+    throw new Error("请输入有效域名或完整的 HTTP(S) URL，不支持空白、反斜杠或通配符");
+  }
+  const isUrl = /^https?:\/\//i.test(input);
+  if (!isUrl && /[:/?#@]/u.test(input)) {
+    throw new Error("裸域名不能包含端口、路径或协议；请填写 example.com，或粘贴完整的 HTTP(S) URL");
+  }
+  let url: URL;
+  try {
+    url = new URL(isUrl ? input : `https://${input}`);
+  } catch {
+    throw new Error("域名或 URL 格式不正确");
+  }
+  if (url.username || url.password) {
+    throw new Error("不接受包含用户名或密码的 URL");
+  }
+  const host = url.hostname.toLowerCase();
+  const labels = host.split(".");
+  if (host === "localhost" || host.endsWith(".localhost") || host.includes(":") ||
+      /^[\d.]+$/u.test(host)) {
+    throw new Error("不允许 IP 地址或 localhost，请填写公网域名");
+  }
+  if (host.length > 253 || labels.length < 2 ||
+      labels.some((label) => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(label))) {
+    throw new Error("请输入有效的完整域名，如 docs.example.com（不支持通配符或末尾的点）");
+  }
+  return host;
+}
+
 export function SettingsPage() {
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [memories, setMemories] = useState<MemoryEntry[]>([]);
@@ -290,6 +322,8 @@ export function SettingsPage() {
   const [workspacesLoading, setWorkspacesLoading] = useState(true);
   const [stats, setStats] = useState<UsageStats | null>(null);
   const [testResult, setTestResult] = useState<string>("");
+  /** 配置首次加载失败时保留原因，用于错误页重试（不能只塞进 testResult 让页面一直"加载中"） */
+  const [configError, setConfigError] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
   const [fetching, setFetching] = useState(false);
@@ -313,6 +347,8 @@ export function SettingsPage() {
   const [newWorkspaceLabel, setNewWorkspaceLabel] = useState("");
   const [newWorkspaceWritable, setNewWorkspaceWritable] = useState(false);
   const [addingWorkspace, setAddingWorkspace] = useState(false);
+  const [newWebDomain, setNewWebDomain] = useState("");
+  const [webDomainError, setWebDomainError] = useState("");
 
   const setCurrentPage = useChatStore((s) => s.setCurrentPage);
   const platform = useUiStore((s) => s.platform);
@@ -350,18 +386,36 @@ export function SettingsPage() {
   const sections = (c: AppConfig) =>
     JSON.stringify({ user: c.user, memory: c.memory, ui: c.ui, tools: c.tools, models: c.models });
 
-  useEffect(() => {
-    invoke<AppConfig>("get_config").then((c) => {
+  /**
+   * 切换当前编辑的提供商：同时刷新脏检查基线并清空上一个提供商的模型列表。
+   * 模型列表属于提供商本身，若不清空，切换后勾选/设为当前会把旧提供商的数据
+   * 写到新提供商身上。
+   */
+  const selectProvider = (provider: LlmProvider | null) => {
+    setEditingProvider(provider ? { ...provider } : null);
+    providerSnapshotRef.current = provider ? JSON.stringify(provider) : "";
+    setProviderModels([]);
+  };
+
+  const loadConfig = async () => {
+    setConfigError(null);
+    try {
+      const c = await invoke<AppConfig>("get_config");
       setConfig(c);
       configSnapshotRef.current = sections(c);
       // 默认选中活跃提供商
       const active = c.llm.providers.find((p) => p.id === c.llm.active_provider_id);
-      if (active) setEditingProvider({ ...active });
-      providerSnapshotRef.current = active ? JSON.stringify(active) : "";
-    }).catch((e) => {
+      selectProvider(active ?? null);
+    } catch (e) {
       console.error("Failed to load config:", e);
-      setTestResult(`❌ 配置加载失败: ${e}`);
-    });
+      const message = typeof e === "string" ? e : e instanceof Error ? e.message : String(e);
+      setConfigError(message);
+      setTestResult(`❌ 配置加载失败: ${message}`);
+    }
+  };
+
+  useEffect(() => {
+    void loadConfig();
     loadMemories();
     invoke<UsageStats>("get_usage_stats").then(setStats).catch(console.error);
     invoke<ToolInfo[]>("list_tools")
@@ -377,6 +431,22 @@ export function SettingsPage() {
     editingProvider !== null &&
     JSON.stringify(editingProvider) !== providerSnapshotRef.current;
   const hasUnsavedChanges = configDirty || providerDirty;
+
+  /** 切换编辑提供商前先守住未保存的修改，避免静默丢失 */
+  const requestSelectProvider = (provider: LlmProvider) => {
+    if (provider.id === editingProvider?.id) return;
+    if (providerDirty) {
+      askConfirm({
+        title: "切换编辑的提供商",
+        description: "当前提供商的修改尚未保存，切换后会丢失。",
+        confirmLabel: "放弃修改并切换",
+        danger: true,
+        onConfirm: () => selectProvider(provider),
+      });
+      return;
+    }
+    selectProvider(provider);
+  };
 
   const handleBack = () => {
     if (hasUnsavedChanges) {
@@ -468,8 +538,7 @@ export function SettingsPage() {
       const c = await invoke<AppConfig>("get_config");
       setConfig((prev) => (prev ? { ...prev, llm: c.llm } : c));
       const added = c.llm.providers.find((p) => p.id === id);
-      if (added) setEditingProvider({ ...added });
-      providerSnapshotRef.current = added ? JSON.stringify(added) : "";
+      selectProvider(added ?? null);
       setShowAddModal(false);
       setTestResult("✅ 提供商已添加");
     } catch (e) {
@@ -495,9 +564,7 @@ export function SettingsPage() {
           // 只合并 llm 段，避免覆盖用户在其他分区尚未保存的编辑
           setConfig((prev) => (prev ? { ...prev, llm: c.llm } : c));
           const active = c.llm.providers.find((p) => p.id === c.llm.active_provider_id);
-          setEditingProvider(active ? { ...active } : null);
-          providerSnapshotRef.current = active ? JSON.stringify(active) : "";
-          setProviderModels([]);
+          selectProvider(active ?? null);
           setTestResult("✅ 已删除");
         } catch (e) {
           setTestResult(`❌ 删除失败: ${e}`);
@@ -512,8 +579,7 @@ export function SettingsPage() {
       const c = await invoke<AppConfig>("get_config");
       setConfig((prev) => (prev ? { ...prev, llm: c.llm } : c));
       const active = c.llm.providers.find((p) => p.id === c.llm.active_provider_id);
-      setEditingProvider(active ? { ...active } : null);
-      providerSnapshotRef.current = active ? JSON.stringify(active) : "";
+      selectProvider(active ?? null);
       setTestResult("✅ 已切换提供商");
     } catch (e) {
       setTestResult(`❌ 切换失败: ${e}`);
@@ -587,13 +653,26 @@ export function SettingsPage() {
   };
 
   const handleSetActiveModel = async (modelId: string) => {
+    if (!editingProvider) return;
+    const providerId = editingProvider.id;
     try {
-      await invoke("set_active_model", { modelId });
-      if (editingProvider) {
-        setEditingProvider({ ...editingProvider, model: modelId });
-      }
+      // 显式指定提供商：用户正在编辑的未必是全局活跃提供商，
+      // 旧实现只改活跃提供商的 current model，会把 B 的模型写到 A 上。
+      await invoke("set_active_model", { providerId, modelId });
       const c = await invoke<AppConfig>("get_config");
-      setConfig(c);
+      // 只合并 llm 段，保留其它分区尚未保存的编辑
+      setConfig((prev) => (prev ? { ...prev, llm: c.llm } : c));
+      const saved = c.llm.providers.find((p) => p.id === providerId);
+      if (saved) {
+        providerSnapshotRef.current = JSON.stringify(saved);
+        // 只更新已落盘的 model / enabled_models，保留编辑器里其它未保存字段
+        setEditingProvider((prev) =>
+          prev && prev.id === providerId
+            ? { ...prev, model: saved.model, enabled_models: saved.enabled_models }
+            : prev
+        );
+      }
+      setTestResult(`✅ 已将 ${modelId} 设为该提供商的当前模型`);
     } catch (e) {
       setTestResult(`❌ 切换模型失败: ${e}`);
     }
@@ -704,10 +783,27 @@ export function SettingsPage() {
   const syncToolsFromBackend = async () => {
     try {
       const c = await invoke<AppConfig>("get_config");
-      setConfig((prev) => (prev ? { ...prev, tools: c.tools ?? prev.tools } : c));
+      const backendWorkspaces = c.tools?.workspaces ?? [];
+      // 工作区命令只立即落盘 workspaces；其它工具设置仍只在点"保存全局配置"时
+      // 落盘。这里只合并 workspaces，不能用后端的整段 tools 覆盖本地未保存的
+      // 工具开关/模式/限额等编辑。
+      setConfig((prev) => {
+        if (!prev) return c;
+        const current = prev.tools ?? DEFAULT_TOOLS_CONFIG;
+        return {
+          ...prev,
+          tools: { ...current, workspaces: backendWorkspaces },
+        };
+      });
       if (configSnapshotRef.current) {
-        const snapshot = JSON.parse(configSnapshotRef.current) as Record<string, unknown>;
-        configSnapshotRef.current = JSON.stringify({ ...snapshot, tools: c.tools });
+        const snapshot = JSON.parse(configSnapshotRef.current) as Record<string, unknown> & {
+          tools?: ToolsConfig;
+        };
+        const snapshotTools = snapshot.tools ?? c.tools ?? DEFAULT_TOOLS_CONFIG;
+        configSnapshotRef.current = JSON.stringify({
+          ...snapshot,
+          tools: { ...snapshotTools, workspaces: backendWorkspaces },
+        });
       }
     } catch (e) {
       console.error("Failed to sync tool config:", e);
@@ -742,6 +838,22 @@ export function SettingsPage() {
     setConfig({ ...config, tools: { ...current, ...patch } });
   };
 
+  const handleAddWebDomain = () => {
+    if (!config) return;
+    try {
+      const domain = normalizeWebDomain(newWebDomain);
+      const domains = (config.tools ?? DEFAULT_TOOLS_CONFIG).web_domain_allowlist;
+      if (domains.some((existing) => existing.toLowerCase() === domain)) {
+        throw new Error("该域名已在允许清单中");
+      }
+      patchTools({ web_domain_allowlist: [...domains, domain] });
+      setNewWebDomain("");
+      setWebDomainError("");
+    } catch (error) {
+      setWebDomainError(error instanceof Error ? error.message : String(error));
+    }
+  };
+
   const handleToggleWorkspaceWritable = async (w: WorkspaceView) => {
     setWorkspaceError("");
     try {
@@ -762,7 +874,7 @@ export function SettingsPage() {
     if (w.is_default) return; // 默认工作区不可删除（后端也会拒绝）
     askConfirm({
       title: "移除工作区",
-      description: `确认移除工作区「${w.label}」？只移除登记，不会删除磁盘上的文件。`,
+      description: `确认移除工作区「${w.label}」？只移除登记，不会删除磁盘上的文件；绑定它的旧会话会回到默认沙箱，该工作区的回滚记录会一并失效。`,
       children: <p className="rewind-desc">{w.path}</p>,
       confirmLabel: "移除",
       danger: true,
@@ -911,9 +1023,23 @@ export function SettingsPage() {
   if (!config) {
     return (
       <div className="settings-page">
-        <p className="settings-loading" role="status">
-          加载中…
-        </p>
+        {configError ? (
+          <div className="test-result" role="alert">
+            <span className="test-result-text">❌ 配置加载失败：{configError}</span>
+            <button
+              type="button"
+              className="chat-error-action"
+              onClick={() => void loadConfig()}
+              title="重新尝试读取配置"
+            >
+              重试
+            </button>
+          </div>
+        ) : (
+          <p className="settings-loading" role="status">
+            加载中…
+          </p>
+        )}
       </div>
     );
   }
@@ -1013,11 +1139,11 @@ export function SettingsPage() {
                 role="button"
                 tabIndex={0}
                 aria-label={`编辑提供商 ${p.name}`}
-                onClick={() => setEditingProvider({ ...p })}
+                onClick={() => requestSelectProvider(p)}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" || e.key === " ") {
                     e.preventDefault();
-                    setEditingProvider({ ...p });
+                    requestSelectProvider(p);
                   }
                 }}
               >
@@ -1576,9 +1702,90 @@ export function SettingsPage() {
           )}
         </div>
 
-        {/* 联网检索 */}
+        {/* 直接抓取不依赖搜索服务；此处只编辑配置，不提供绕过审批的抓取入口。 */}
         <h4 className="tool-subsection-title">
-          <IconSearch /> 联网检索
+          <IconLink /> 直接读取网页（无需搜索服务）
+        </h4>
+        <p className="settings-hint">
+          向 Agent 提供 HTTP(S) 链接即可通过 web_fetch 读取，无需开启下方联网检索、配置搜索服务或 API Key。
+          仅任务会话的 Plan / Work 可用，普通聊天与悬浮窗不可用；工具总开关也必须开启。
+        </p>
+        <p className="settings-hint" role="status">
+          {toolsConfig.web_domain_allowlist.length === 0
+            ? "当前允许清单为空：网页抓取已禁用。"
+            : `已配置 ${toolsConfig.web_domain_allowlist.length} 个允许域名${toolsConfig.enabled ? "" : "；工具总开关已关闭，当前不可抓取"}。`}
+          添加 example.com 会同时允许其子域名（如 docs.example.com），请尽量填写范围较小的域名。
+          添加或移除后需点击「保存全局配置」才会生效。
+        </p>
+        <div className="workspace-list" aria-label="网页抓取允许域名">
+          {toolsConfig.web_domain_allowlist.map((domain, index) => (
+            <div className="workspace-item" key={`${domain}-${index}`}>
+              <div className="workspace-info">
+                <span className="workspace-path" title={domain}>{domain}</span>
+              </div>
+              <button
+                type="button"
+                className="workspace-remove-btn"
+                title={`移除域名 ${domain}`}
+                aria-label={`移除域名 ${domain}`}
+                onClick={() => {
+                  patchTools({ web_domain_allowlist: toolsConfig.web_domain_allowlist.filter((_, i) => i !== index) });
+                  setWebDomainError("");
+                }}
+              >
+                <IconX />
+              </button>
+            </div>
+          ))}
+        </div>
+        <div className="workspace-add">
+          <input
+            className="workspace-path-input"
+            value={newWebDomain}
+            disabled={!toolsConfig.enabled}
+            onChange={(event) => {
+              setNewWebDomain(event.target.value);
+              setWebDomainError("");
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                handleAddWebDomain();
+              }
+            }}
+            placeholder="docs.example.com 或 https://docs.example.com/guide"
+            aria-label="添加网页抓取允许域名或 HTTP(S) URL"
+            aria-invalid={Boolean(webDomainError)}
+            aria-describedby={webDomainError ? "web-domain-error" : "web-domain-help"}
+            spellCheck={false}
+            autoCapitalize="none"
+            autoComplete="off"
+          />
+          <button
+            type="button"
+            className="workspace-add-btn"
+            disabled={!toolsConfig.enabled || !newWebDomain.trim()}
+            onClick={handleAddWebDomain}
+          >
+            + 添加域名
+          </button>
+        </div>
+        {webDomainError && (
+          <div className="workspace-error" id="web-domain-error" role="alert">
+            <IconAlert /> {webDomainError}
+          </div>
+        )}
+        <p className="settings-hint" id="web-domain-help">
+          完整 URL 只提取域名，不保存端口、路径或查询参数；裸域名不能带端口或路径。
+          不接受 IP、localhost、通配符或无效域名；解析到本机 / 内网的地址仍会被后端拒绝。
+          读取默认需审批（已有免审批授权或任务 AUTO 除外），白名单不是免审批授权。
+          仅抓取静态 HTML / 文本，不执行 JavaScript、不登录、不共享浏览器 Cookie，也不是内置浏览器。
+          目标网站会收到访问请求，读取结果会进入发送给所配置 LLM 的对话，请勿提供含令牌或敏感参数的链接。
+        </p>
+
+        {/* 可选的第三方 / 自建检索 */}
+        <h4 className="tool-subsection-title">
+          <IconSearch /> 联网检索（可选搜索服务）
         </h4>
         <label>
           <span>启用联网检索</span>
@@ -1591,7 +1798,7 @@ export function SettingsPage() {
             }
           />
           <span className="settings-hint">
-            这是唯一会把你的提问内容发给第三方的能力，因此默认关闭。
+            会把检索关键词发送给所配置的搜索服务，因此默认关闭；自建服务也可能联系上游搜索引擎。
             检索只返回候选链接，正文仍需用 web_fetch 打开并受域名白名单限制
           </span>
         </label>
@@ -1935,11 +2142,9 @@ export function SettingsPage() {
               <span className="platform-diagnostic-item">
                 全局快捷键：
                 {platform.globalShortcutBackend === "portal"
-                  ? globalShortcutStatus?.available
+                  ? (globalShortcutStatus?.available ?? platform.globalShortcut)
                     ? "可用（系统门户，实验）"
-                    : globalShortcutStatus
-                      ? "门户未就绪（实验）"
-                      : "正在请求门户授权…"
+                    : "门户未就绪（实验，详见下方说明）"
                   : platform.globalShortcut
                     ? "可用"
                     : "不可用"}

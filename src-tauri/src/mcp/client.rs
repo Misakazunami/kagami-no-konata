@@ -133,6 +133,9 @@ pub struct McpClient {
     lines: Receiver<std::result::Result<String, String>>,
     reader: Option<JoinHandle<()>>,
     next_id: u64,
+    /// Shutdown is shared by all tools from this server and may precede Drop.
+    /// Never signal the numeric PID again after it has been reaped/reused.
+    terminated: bool,
 }
 
 impl Drop for McpClient {
@@ -140,8 +143,7 @@ impl Drop for McpClient {
         // 进程由我们自己管：客户端没了就把服务器收掉，别留孤儿进程。
         // kill 之后管道两端关闭：写线程从阻塞的 write_all 返回并因 Sender
         // 随后被释放而退出，读线程拿到 EOF。
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.terminate();
         // **绝不 join 这两个线程**：
         // - 读线程可能因孙进程（npx/uvx 包一层）仍持有 stdout 而永远等不到 EOF；
         // - 写线程要等 Sender 释放才结束，而 Drop 执行时字段尚未释放，join 必死锁。
@@ -156,13 +158,56 @@ impl Drop for McpClient {
 }
 
 impl McpClient {
+    /// 结束服务器进程树
+    ///
+    /// 只 kill 直接子进程不够：Windows 上 `.cmd` 入口是 `cmd.exe`，Unix 上
+    /// `npx`/`uvx` 也会再派生 node/python，孙进程仍持有管道并继续运行。
+    /// Unix 在启动时把服务器放进独立进程组，这里整组 SIGKILL；Windows 用
+    /// `taskkill /T` 回收整棵进程树。
+    fn terminate(&mut self) {
+        if self.terminated {
+            return;
+        }
+        self.terminated = true;
+        let pid = self.child.id();
+        #[cfg(unix)]
+        {
+            // SAFETY: 负 pid 表示向该进程组发信号；服务器由本客户端以
+            // process_group(0) 启动，pgid 即子进程 pid，不会波及本进程所在组。
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            use std::process::Command as StdCommand;
+            // Never resolve the cleanup executable through an untrusted cwd/PATH.
+            if let Some(executable) = std::env::var_os("SystemRoot")
+                .map(std::path::PathBuf::from)
+                .map(|root| root.join("System32").join("taskkill.exe"))
+                .filter(|path| path.is_file())
+            {
+                let mut killer = StdCommand::new(executable);
+                killer
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                // CREATE_NO_WINDOW：不要在桌面上闪出控制台窗口
+                killer.creation_flags(0x0800_0000);
+                let _ = killer.status();
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
     /// 主动结束服务器进程（用户停用/取消信任时调用）
     ///
     /// 与 `Drop` 相同：kill 之后管道关闭，读写线程自然退出。之后这个客户端
     /// 不能再发请求（用户重新启用需要重启应用来重建连接，如实报错即可）。
     pub fn shutdown(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.terminate();
     }
 
     /// 启动服务器并完成握手（阻塞，调用方负责放到后台线程或用启动路径执行）
@@ -171,7 +216,14 @@ impl McpClient {
             anyhow::bail!("MCP 服务器「{}」没有配置启动命令", cfg.id);
         }
 
-        let mut child = build_command(cfg)
+        let mut command = build_command(cfg);
+        // Unix：让服务器成为独立进程组组长，便于整组回收其派生进程。
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let mut child = command
             .env_clear()
             // 白名单环境变量 + 用户为该服务器显式配置的项
             .envs(crate::agent::harness::command_guard::sanitized_env())
@@ -236,6 +288,7 @@ impl McpClient {
             lines,
             reader: Some(reader),
             next_id: 1,
+            terminated: false,
         };
 
         let init = client.request(
@@ -259,12 +312,23 @@ impl McpClient {
     pub fn list_tools(&mut self) -> Result<Vec<McpToolInfo>> {
         let mut out: Vec<McpToolInfo> = Vec::new();
         let mut cursor: Option<String> = None;
+        // 整个翻页共用同一个截止时间。否则一个不断返回 cursor 且每页都卡到
+        // 超时的服务器能把启动拖到 10×5 秒；调用方注释承诺的只是"一次握手级"预算。
+        let deadline = std::time::Instant::now() + HANDSHAKE_TIMEOUT;
         for _ in 0..MAX_TOOL_PAGES {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                anyhow::bail!(
+                    "MCP 服务器「{}」列出工具超时（{} 秒）",
+                    self.server_id,
+                    HANDSHAKE_TIMEOUT.as_secs()
+                );
+            }
             let params = match &cursor {
                 Some(cursor) => json!({"cursor": cursor}),
                 None => json!({}),
             };
-            let result = self.request("tools/list", params, HANDSHAKE_TIMEOUT)?;
+            let result = self.request("tools/list", params, remaining)?;
             let tools = result
                 .get("tools")
                 .and_then(|v| v.as_array())
@@ -472,6 +536,40 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max: usize) -> std::io::Result<
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn repeated_shutdown_and_drop_do_not_signal_a_reused_pid() {
+        let mut command = if cfg!(windows) {
+            let mut command = Command::new(crate::agent::harness::command_guard::windows_cmd_exe());
+            command.args(["/d", "/c", "exit", "0"]);
+            command
+        } else {
+            let mut command = Command::new("sh");
+            command.args(["-c", "exit 0"]);
+            command
+        };
+        let child = command.spawn().expect("spawn fixture child");
+        let (writes, _) = mpsc::channel();
+        let (_, lines) = mpsc::channel();
+        let mut client = McpClient {
+            server_id: "test".into(),
+            child,
+            writes,
+            writer: None,
+            lines,
+            reader: None,
+            next_id: 1,
+            terminated: false,
+        };
+        client.shutdown();
+        assert!(client.terminated);
+        assert!(client.child.try_wait().unwrap().is_some());
+        // Subsequent tools and Drop must take the no-op path, rather than invoking
+        // taskkill / kill(-pid) with a PID that the OS is now free to reuse.
+        client.shutdown();
+        client.shutdown();
+        drop(client);
+    }
 
     #[test]
     fn bounded_line_reader_splits_and_strips_crlf() {

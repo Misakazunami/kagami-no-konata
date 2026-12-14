@@ -160,6 +160,12 @@ async fn summarize_messages(
 
     // 摘要本身也要有上限，否则它会长成新的上下文炸弹
     let summary = summary.trim().to_string();
+    // 空摘要必须当作失败：调用方会推进 summarized_count 水位，
+    // 若把空字符串当成功落库，这段历史既不在摘要里也不在最近原文窗口里，
+    // 等于被永久丢弃。失败分支会临时放大原文窗口兜底。
+    if summary.is_empty() {
+        anyhow::bail!("摘要模型返回了空内容");
+    }
     Ok(summary.chars().take(4000).collect())
 }
 
@@ -364,7 +370,7 @@ fn build_tool_runtime(
     app: &AppHandle,
     window: &WebviewWindow,
     state: &AppState,
-    llm_provider: &LlmProvider,
+    embedding_provider: &LlmProvider,
     session_type: &str,
     task_mode: &str,
     target_workspace_id: Option<&str>,
@@ -375,23 +381,13 @@ fn build_tool_runtime(
         return None;
     }
 
-    let (mut tools_cfg, app_data_dir) = {
+    let (tools_cfg, app_data_dir) = {
         let config = state.config.lock().ok()?;
         (config.tools.clone(), state.app_data_dir.clone())
     };
 
     if !tools_cfg.enabled {
         return None;
-    }
-
-    // 如果任务会话绑定了特定的工作区，则优先将该工作区置顶/设为该轮的默认工作区
-    if let Some(ws_id) = target_workspace_id {
-        if let Some(pos) = tools_cfg.workspaces.iter().position(|w| w.id == ws_id) {
-            let mut target = tools_cfg.workspaces.remove(pos);
-            // 标记为主工作区，使模型可以直接以相对路径访问该目录
-            target.id = crate::config::types::DEFAULT_WORKSPACE_ID.to_string();
-            tools_cfg.workspaces.insert(0, target);
-        }
     }
 
     // 根据会话类型与模式动态决定工具权限与步数限制：
@@ -404,7 +400,18 @@ fn build_tool_runtime(
     // 只有任务 Plan 模式放开"联网只读"：调查阶段需要查版本/报错资料
     let plan_network = session_type == "task" && task_mode == "plan";
 
-    let workspaces = WorkspaceSet::from_config(&tools_cfg, &app_data_dir);
+    let mut workspaces = WorkspaceSet::from_config(&tools_cfg, &app_data_dir);
+    // 如果任务会话绑定了特定的工作区，则让该轮的无前缀相对路径默认落到它。
+    // 注意只设置默认目标的优先级，绝不该写工作区 id：快照按 root_id 记录，
+    // 回滚也按 root_id 查找，改写 id 会把备份还原到另一个工作区。
+    if let Some(ws_id) = target_workspace_id {
+        if !workspaces.set_preferred_default(ws_id) {
+            eprintln!(
+                "[tools] 会话绑定的工作区「{}」不存在，相对路径回退到配置的默认工作区",
+                ws_id
+            );
+        }
+    }
     // 写类工具改动前的快照：让"模型动过的文件"可以一键回滚
     let snapshots = Arc::new(crate::agent::harness::SnapshotStore::new(
         &app_data_dir,
@@ -416,7 +423,7 @@ fn build_tool_runtime(
         mode: effective_mode,
         screenshot_max_dim: tools_cfg.screenshot_max_dim,
         screenshot_jpeg_quality: tools_cfg.screenshot_jpeg_quality,
-        llm_provider: Some(llm_provider.clone()),
+        llm_provider: Some(embedding_provider.clone()),
         memory: Some(state.memory_store.clone()),
         personas: Some(state.personas.clone()),
         chat_store: Some(state.chat_store.clone()),
@@ -700,7 +707,7 @@ async fn run_generation(
         (
             config.user.nickname.clone(),
             config.user.clone(),
-            config.llm.active_provider().clone(),
+            crate::llm::router::embedding_provider(&config).clone(),
             config.memory.enabled,
             config.memory.auto_extract,
             config.memory.max_context_memories,
@@ -715,6 +722,10 @@ async fn run_generation(
         let config = state.config.lock().map_err(|e| e.to_string())?;
         crate::llm::router::resolve(&config, model_pref.as_ref(), &session_type, &task_mode)
     };
+    // 全局记忆库没有记录 embedding 模型身份，不能随会话或 Plan/Work 聊天
+    // 路由切换向量空间。检索、save_memory 与自动提取保持使用同一全局快照。
+    // 用户主动修改全局 embedding 模型后，历史向量仍需重新建立（同维也不可混算）。
+    let embedding_provider = llm_provider.clone();
 
     // 构建上下文（必要时增量压缩早期历史）
     let (conversation, context_summary) =
@@ -724,7 +735,7 @@ async fn run_generation(
     // 一次性交互不做检索，省掉一次 embedding 调用
     let retrieved_memories = if memory_enabled && persist {
         let query = build_retrieval_query(&content, &conversation);
-        let proxy = LlmProxy::new(&llm_provider);
+        let proxy = LlmProxy::new(&embedding_provider);
         match proxy.embed(vec![query]).await {
             Ok(mut embeddings) => match embeddings.pop() {
                 Some(query_embedding) => {
@@ -750,7 +761,7 @@ async fn run_generation(
         app,
         window,
         state,
-        &llm_provider,
+        &embedding_provider,
         &session_type,
         &task_mode,
         workspace_id.as_deref(),
@@ -1072,6 +1083,7 @@ async fn run_generation(
 
         match MemoryExtractor::extract(
             &llm_provider,
+            &embedding_provider,
             &extract_window,
             &session_id,
             &existing_memories,

@@ -224,7 +224,13 @@ impl MemoryStore {
                content = excluded.content,
                memory_type = excluded.memory_type,
                importance = excluded.importance,
-               embedding_blob = COALESCE(excluded.embedding_blob, memories.embedding_blob),
+               -- 只有正文没变时才允许沿用旧向量；正文变了却没有新向量时
+               -- 必须清空，否则新正文会被旧语义向量排序（内容与向量不一致）。
+               embedding = CASE WHEN memories.content = excluded.content
+                                THEN memories.embedding ELSE NULL END,
+               embedding_blob = CASE WHEN memories.content = excluded.content
+                                     THEN COALESCE(excluded.embedding_blob, memories.embedding_blob)
+                                     ELSE excluded.embedding_blob END,
                last_accessed = excluded.last_accessed",
             rusqlite::params![
                 memory.id,
@@ -253,19 +259,15 @@ impl MemoryStore {
         }
 
         let mut imported = 0usize;
-        let mut failed = 0usize;
         for entry in entries {
-            match Self::upsert(&tx, entry) {
-                Ok(()) => imported += 1,
-                Err(e) => {
-                    failed += 1;
-                    eprintln!("[memory] 导入记忆失败 {}: {}", entry.id, e);
-                }
-            }
+            // 任何一条写入失败都向上返回，让事务整体回滚：
+            // 覆盖式导入已经删掉了旧数据，不能把半套导入提交后还声称"已回滚"。
+            Self::upsert(&tx, entry)?;
+            imported += 1;
         }
 
         tx.commit()?;
-        Ok((imported, failed))
+        Ok((imported, 0))
     }
 
     /// 向量检索：返回综合得分 top_k
@@ -598,6 +600,81 @@ mod tests {
 
         // 纯控制字符 → 清洗后为空，整条跳过
         assert!(MemoryStore::sanitize_imported(entry("\x00\x07")).is_none());
+    }
+
+    /// 正文变了但没有新向量时必须清掉旧向量，不能继续用旧语义给新正文排序
+    #[test]
+    fn content_change_without_embedding_clears_stale_vector() {
+        let dir = std::env::temp_dir().join(format!("konata-memory-vec-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = crate::store::db::init_db(&dir).unwrap();
+        let store = MemoryStore::new(conn);
+
+        let mut original = entry("旧内容");
+        original.embedding = Some(vec![1.0, 0.0]);
+        store.store_memory(&original).unwrap();
+
+        // 正文更新、向量缺省
+        let mut changed = entry("完全不同的新内容");
+        changed.embedding = None;
+        store.store_memory(&changed).unwrap();
+
+        let (legacy, blob): (Option<String>, Option<Vec<u8>>) = store
+            .conn
+            .query_row(
+                "SELECT embedding, embedding_blob FROM memories WHERE id = ?1",
+                [&original.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(legacy.is_none() && blob.is_none(), "旧向量必须被清空");
+
+        // 同内容重复写入时仍可保留旧向量（没有新向量可更新）
+        store.store_memory(&original).unwrap();
+        let blob: Option<Vec<u8>> = store
+            .conn
+            .query_row(
+                "SELECT embedding_blob FROM memories WHERE id = ?1",
+                [&original.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(blob.is_some(), "正文未变时应保留已有向量");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 覆盖式导入中途出错必须整体回滚，不能清掉旧数据后只提交半套
+    #[test]
+    fn failed_overwrite_import_rolls_back_deletion() {
+        let dir =
+            std::env::temp_dir().join(format!("konata-memory-rollback-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = crate::store::db::init_db(&dir).unwrap();
+        let store = MemoryStore::new(conn);
+
+        let mut old = entry("原来的记忆");
+        old.id = "keep-old".to_string();
+        store.store_memory(&old).unwrap();
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_import BEFORE INSERT ON memories
+                 WHEN NEW.content = 'boom'
+                 BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+            )
+            .unwrap();
+
+        let mut good = entry("新的记忆");
+        good.id = "new-good".to_string();
+        let mut bad = entry("boom");
+        bad.id = "new-bad".to_string();
+        let result = store.import_memories(&[good, bad], false);
+        assert!(result.is_err(), "中途失败必须返回错误");
+
+        let remaining = store.list_memories(None).unwrap();
+        assert_eq!(remaining.len(), 1, "旧数据不得被清掉：{remaining:?}");
+        assert_eq!(remaining[0].id, "keep-old");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

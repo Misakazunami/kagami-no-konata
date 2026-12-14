@@ -22,6 +22,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
         include_str!("migrations/014_tool_invocation_tokens.sql"),
     ),
     (15, include_str!("migrations/015_session_auto_approve.sql")),
+    (16, include_str!("migrations/016_workspace_tombstones.sql")),
 ];
 
 /// 打开数据库连接（应用 WAL 等 PRAGMA，不执行迁移）
@@ -54,6 +55,7 @@ const CREATE_SCRIPTS: &[&str] = &[
     include_str!("migrations/008_snapshots.sql"),
     include_str!("migrations/009_notes.sql"),
     include_str!("migrations/013_session_grants.sql"),
+    include_str!("migrations/016_workspace_tombstones.sql"),
     STATS_DDL,
 ];
 
@@ -481,6 +483,7 @@ mod tests {
             "tool_invocations",
             "session_plans",
             "workspace_snapshots",
+            "workspace_tombstones",
             "tool_notes",
             "session_grants",
         ] {

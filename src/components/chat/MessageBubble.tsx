@@ -244,14 +244,16 @@ function MessageBubbleImpl({
 
   // 确认框的执行与取消（取消"编辑"确认时回到编辑态，不丢用户刚敲的内容）
   const confirmedRef = useRef(false);
-  const runPending = async () => {
+  const runPending = () => {
     const action = pendingAction;
     if (!action) return;
     confirmedRef.current = true;
+    // 不等待整轮生成完成：确认框只需在动作已被接受后立刻关闭，
+    // 否则生成（以及后端的标题/记忆调用）期间的"处理中…"弹窗会锁住整个界面。
     if (action.kind === "retry") {
-      await useChatStore.getState().retryMessage(message.id);
+      void useChatStore.getState().retryMessage(message.id);
     } else {
-      await useChatStore.getState().editMessage(message.id, action.content);
+      void useChatStore.getState().editMessage(message.id, action.content);
     }
   };
   const closePending = () => {

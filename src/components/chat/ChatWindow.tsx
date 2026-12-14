@@ -113,8 +113,18 @@ export function ChatWindow() {
    */
   const [userCollapsed, setUserCollapsed] = useState(false);
   const isNarrowWindow = useMediaQuery(SIDEBAR_AUTO_COLLAPSE_QUERY);
-  const autoCollapsed = isNarrowWindow;
-  const sidebarCollapsed = userCollapsed || autoCollapsed;
+  /*
+   * 窄屏下侧栏是覆盖层，必须有一个独立的开关状态：
+   * 若继续把"窄屏自动收起"与用户偏好做或运算，窄屏时折叠恒为 true，
+   * 顶栏按钮无论怎么点都打不开侧栏。宽屏仍只使用 userCollapsed。
+   */
+  const [narrowOpen, setNarrowOpen] = useState(false);
+  const sidebarCollapsed = isNarrowWindow ? !narrowOpen : userCollapsed;
+
+  // 跨越断点时回到"窄屏默认收起"，不把宽屏偏好带进来
+  useEffect(() => {
+    setNarrowOpen(false);
+  }, [isNarrowWindow]);
 
   // 折叠偏好跟随配置：首次读取（不清空已有偏好），之后每次改动写回
   const sidebarLoadedRef = useRef(false);
@@ -161,7 +171,11 @@ export function ChatWindow() {
   }, [userCollapsed]);
 
   const toggleSidebar = () => {
-    setUserCollapsed((prev) => !prev);
+    if (isNarrowWindow) {
+      setNarrowOpen((prev) => !prev);
+    } else {
+      setUserCollapsed((prev) => !prev);
+    }
   };
 
   /**
@@ -172,7 +186,7 @@ export function ChatWindow() {
    */
   const handleSwitchSession = (sessionId: string) => {
     void switchSession(sessionId);
-    if (isNarrowWindow) setUserCollapsed(true);
+    if (isNarrowWindow) setNarrowOpen(false);
   };
 
   // 待确认的删除会话（原生 confirm 样式不可控、文案也放不下影响范围提示）
@@ -401,10 +415,7 @@ export function ChatWindow() {
    */
   const handleMainClick = () => {
     if (!isNarrowWindow) return;
-    setUserCollapsed((prev) => {
-      if (prev) return prev;
-      return true;
-    });
+    setNarrowOpen(false);
   };
 
   return (
@@ -609,18 +620,28 @@ export function ChatWindow() {
                 发送失败时原文已由 store 回填进输入框：这里把"下一步"说清楚，
                 用户不必盯着一行红字猜该怎么办。
               */}
-              <button
-                className="chat-error-action"
-                onClick={() => {
-                  const el = document.querySelector<HTMLTextAreaElement>(
-                    ".input-box textarea"
-                  );
-                  el?.focus();
-                }}
-                title="定位到输入框（原文已填回，可直接修改后重发）"
-              >
-                修改重发
-              </button>
+              {currentSessionId ? (
+                <button
+                  className="chat-error-action"
+                  onClick={() => {
+                    const el = document.querySelector<HTMLTextAreaElement>(
+                      ".input-box textarea"
+                    );
+                    el?.focus();
+                  }}
+                  title="定位到输入框（原文已填回，可直接修改后重发）"
+                >
+                  修改重发
+                </button>
+              ) : (
+                <button
+                  className="chat-error-action"
+                  onClick={() => void initSession()}
+                  title="重新尝试创建/加载今日会话"
+                >
+                  重试
+                </button>
+              )}
               <button
                 className="chat-error-action"
                 onClick={() => {

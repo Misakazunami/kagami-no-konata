@@ -173,11 +173,22 @@ fn build_chat_request(
         None => provider.enable_thinking.then_some(true),
     }
     .filter(|_| crate::llm::capabilities::provider_supports_thinking(provider, &provider.model));
+    // OpenAI 原生推理模型的参数规则：
+    // - 不接受任意 temperature（只允许默认值），最稳妥的是完全不发送；
+    // - 输出上限必须用 max_completion_tokens，而不是 max_tokens。
+    // 其它模型（含各类 OpenAI 兼容网关）保持原有参数不变，避免把可用请求改成 400。
+    let native_reasoning = crate::llm::capabilities::is_openai_reasoning_model(&provider.model);
+    let (max_tokens, max_completion_tokens) = if native_reasoning {
+        (None, provider.max_tokens)
+    } else {
+        (provider.max_tokens, None)
+    };
     ChatRequest {
         model: provider.model.clone(),
         messages,
-        max_tokens: provider.max_tokens,
-        temperature: provider.temperature,
+        max_tokens,
+        max_completion_tokens,
+        temperature: (!native_reasoning).then_some(provider.temperature),
         stream,
         enable_thinking,
         tool_choice: tools.as_ref().map(|_| "auto".to_string()),
@@ -383,6 +394,64 @@ mod tests {
         p.max_tokens = Some(4096);
         let json = request_json(&p, ProviderOverrides::default());
         assert_eq!(json["max_tokens"], serde_json::json!(4096));
+        assert!(json.get("max_completion_tokens").is_none(), "{json}");
+        let temperature = json["temperature"]
+            .as_f64()
+            .expect("普通模型继续发送 temperature");
+        assert!((temperature - p.temperature as f64).abs() < 1e-6, "{json}");
+    }
+
+    /// OpenAI 原生推理模型：不发 temperature / max_tokens，长度限制改用 max_completion_tokens
+    #[test]
+    fn native_reasoner_uses_max_completion_tokens_without_temperature() {
+        for model in ["o1", "o3-mini", "o4-mini", "gpt-5", "openai/gpt-5.1"] {
+            let mut p = provider();
+            p.model = model.to_string();
+            p.max_tokens = Some(2048);
+            p.temperature = 0.2;
+            let json = request_json(&p, ProviderOverrides::default());
+            assert!(
+                json.get("temperature").is_none(),
+                "{model} 不接受非默认 temperature：{json}"
+            );
+            assert!(
+                json.get("max_tokens").is_none(),
+                "{model} 应改用 max_completion_tokens：{json}"
+            );
+            assert_eq!(json["max_completion_tokens"], serde_json::json!(2048));
+            assert!(json.get("enable_thinking").is_none(), "{json}");
+        }
+
+        // 未配置上限时两个字段都不该出现
+        let mut p = provider();
+        p.model = "o3-mini".to_string();
+        let json = request_json(&p, ProviderOverrides::default());
+        assert!(json.get("max_tokens").is_none(), "{json}");
+        assert!(json.get("max_completion_tokens").is_none(), "{json}");
+        assert!(json.get("temperature").is_none(), "{json}");
+    }
+
+    /// 非 OpenAI 推理模型（含第三方 reasoner）保持原参数，不能被一刀切误伤
+    #[test]
+    fn non_openai_reasoners_keep_original_parameters() {
+        for model in ["deepseek-reasoner", "deepseek-r1", "qwq-32b", "gpt-4o"] {
+            let mut p = provider();
+            p.model = model.to_string();
+            p.max_tokens = Some(1024);
+            p.temperature = 0.3;
+            let json = request_json(&p, ProviderOverrides::default());
+            assert_eq!(
+                json["max_tokens"],
+                serde_json::json!(1024),
+                "{model}: {json}"
+            );
+            let temperature = json["temperature"].as_f64().expect("temperature");
+            assert!((temperature - 0.3).abs() < 1e-6, "{model}: {json}");
+            assert!(
+                json.get("max_completion_tokens").is_none(),
+                "{model}: {json}"
+            );
+        }
     }
 
     /// 覆盖项属于"这一轮"：热更新提供商配置不得把它冲掉

@@ -285,7 +285,14 @@ pub async fn save_persona(
     write_persona_file(&dir, &persona_id, &yaml_content)?;
 
     // 热重载：保存的人格立即对聊天生效（无需重启）
-    state.dispatcher.chat_agent().reload_personas(&dir);
+    //
+    // `reload_personas` 接收的是应用数据根目录（内部会自己拼 `personas/`）。
+    // 这里之前误传了已经拼好的 `personas` 目录，导致重载时去读
+    // `<app_data>/personas/personas`，保存后反而把引擎里的用户人格全部丢掉。
+    state
+        .dispatcher
+        .chat_agent()
+        .reload_personas(&state.app_data_dir);
 
     Ok(())
 }

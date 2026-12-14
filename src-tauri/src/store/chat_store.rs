@@ -1,6 +1,7 @@
 use anyhow::Result;
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension};
+use std::collections::HashSet;
 use uuid::Uuid;
 
 use crate::agent::context::{Message, Role, Session};
@@ -909,6 +910,108 @@ impl ChatStore {
         Ok(())
     }
 
+    // ─── 工作区引用与退役 id ───
+
+    /// 会话仍绑定的、已不在 `valid_ids` 中的工作区 id（去重）
+    pub fn dangling_session_workspace_ids(
+        &self,
+        valid_ids: &HashSet<String>,
+    ) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT workspace_id FROM sessions WHERE workspace_id IS NOT NULL")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let id = row?;
+            if !valid_ids.contains(&id) {
+                out.push(id);
+            }
+        }
+        Ok(out)
+    }
+
+    /// 清除引用某个工作区的全部会话绑定（会话回到默认沙箱）
+    pub fn clear_workspace_bindings(&self, workspace_id: &str) -> Result<usize> {
+        let changed = self.conn.execute(
+            "UPDATE sessions SET workspace_id = NULL, updated_at = ?1 WHERE workspace_id = ?2",
+            rusqlite::params![Utc::now().to_rfc3339(), workspace_id],
+        )?;
+        Ok(changed)
+    }
+
+    /// 记录一个已退役的工作区 id；之后新增工作区不会复用它
+    pub fn retire_workspace_id(&self, workspace_id: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO workspace_tombstones (id, retired_at) VALUES (?1, ?2)",
+            rusqlite::params![workspace_id, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// 所有不能复用的工作区 id：已退役 + 会话/快照仍在引用的
+    pub fn reserved_workspace_ids(&self) -> Result<HashSet<String>> {
+        let mut ids = HashSet::new();
+        for sql in [
+            "SELECT id FROM workspace_tombstones",
+            "SELECT DISTINCT workspace_id FROM sessions WHERE workspace_id IS NOT NULL",
+            "SELECT DISTINCT root_id FROM workspace_snapshots",
+        ] {
+            let mut stmt = self.conn.prepare(sql)?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                ids.insert(row?);
+            }
+        }
+        Ok(ids)
+    }
+
+    /// 快照索引仍引用、但工作区已经不在配置中的 root id（去重）
+    pub fn dangling_snapshot_roots(&self, valid_ids: &HashSet<String>) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT root_id FROM workspace_snapshots")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let id = row?;
+            if !valid_ids.contains(&id) {
+                out.push(id);
+            }
+        }
+        Ok(out)
+    }
+
+    /// 取出并删除某个工作区的全部快照索引行（备份文件由调用方清理）
+    pub fn take_snapshots_for_root(&self, root_id: &str) -> Result<Vec<SnapshotRow>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let rows = {
+            let mut stmt = tx.prepare(
+                "SELECT id, session_id, stream_id, root_id, rel_path, backup_name, bytes, created_at
+                 FROM workspace_snapshots WHERE root_id = ?1 ORDER BY created_at ASC",
+            )?;
+            let mapped = stmt.query_map([root_id], |row| {
+                Ok(SnapshotRow {
+                    id: row.get(0)?,
+                    session_id: row.get(1)?,
+                    stream_id: row.get(2)?,
+                    root_id: row.get(3)?,
+                    rel_path: row.get(4)?,
+                    backup_name: row.get(5)?,
+                    bytes: row.get(6).unwrap_or(0),
+                    created_at: row.get(7)?,
+                })
+            })?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        tx.execute(
+            "DELETE FROM workspace_snapshots WHERE root_id = ?1",
+            [root_id],
+        )?;
+        tx.commit()?;
+        Ok(rows)
+    }
+
     /// 删除会话（事务保证消息与会话原子删除）
     pub fn delete_session(&self, session_id: &str) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
@@ -1289,24 +1392,40 @@ impl ChatStore {
         Ok(rows)
     }
 
-    /// 清理过期的备份索引（保留最近 `keep_days` 天）
+    /// 清理过期的备份索引（保留最近 `keep_days` 天），返回被删除的行
     ///
     /// 备份文件是磁盘上的真金白银，必须有回收机制，否则用户每改一次文件就多留一份。
-    pub fn prune_snapshots(&self, keep_days: i64) -> Result<Vec<String>> {
+    /// **按行删除而不是按 stream 整组删除**：同一轮生成可能持续很久，
+    /// 不能因为其中一条过期就把仍在保留期内的其它备份一起删掉。
+    pub fn prune_snapshots(&self, keep_days: i64) -> Result<Vec<SnapshotRow>> {
         let cutoff = (Utc::now() - chrono::Duration::days(keep_days)).to_rfc3339();
-        let streams: Vec<String> = {
-            let mut stmt = self.conn.prepare(
-                "SELECT DISTINCT stream_id FROM workspace_snapshots WHERE created_at < ?1",
+        let tx = self.conn.unchecked_transaction()?;
+        let rows: Vec<SnapshotRow> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, session_id, stream_id, root_id, rel_path, backup_name, bytes, created_at
+                 FROM workspace_snapshots WHERE created_at < ?1",
             )?;
             let rows = stmt
-                .query_map([&cutoff], |row| row.get::<_, String>(0))?
+                .query_map([&cutoff], |row| {
+                    Ok(SnapshotRow {
+                        id: row.get(0)?,
+                        session_id: row.get(1)?,
+                        stream_id: row.get(2)?,
+                        root_id: row.get(3)?,
+                        rel_path: row.get(4)?,
+                        backup_name: row.get(5)?,
+                        bytes: row.get(6).unwrap_or(0),
+                        created_at: row.get(7)?,
+                    })
+                })?
                 .collect::<Result<Vec<_>, _>>()?;
             rows
         };
-        for stream in &streams {
-            self.delete_snapshots(stream)?;
+        for row in &rows {
+            tx.execute("DELETE FROM workspace_snapshots WHERE id = ?1", [&row.id])?;
         }
-        Ok(streams)
+        tx.commit()?;
+        Ok(rows)
     }
 
     // ─── 会话级持久授权（审批弹窗的「本会话允许」） ───
@@ -1381,6 +1500,70 @@ mod tests {
             model: Some("m1".to_string()),
             thinking: Some(true),
         }
+    }
+
+    #[test]
+    fn workspace_references_can_be_reconciled_and_retired() {
+        let (store, dir) = temp_store("workspace-refs");
+        let session = store
+            .create_session("persona", "t", Some("task"), Some("work"), Some("notes"))
+            .expect("create session");
+
+        let only_default: HashSet<String> = HashSet::from(["default".to_string()]);
+        assert_eq!(
+            store.dangling_session_workspace_ids(&only_default).unwrap(),
+            vec!["notes".to_string()]
+        );
+        let both: HashSet<String> = HashSet::from(["default".to_string(), "notes".to_string()]);
+        assert!(store
+            .dangling_session_workspace_ids(&both)
+            .unwrap()
+            .is_empty());
+
+        // 退役 id + 清空会话绑定
+        store.retire_workspace_id("notes").unwrap();
+        store.retire_workspace_id("notes").unwrap(); // 幂等
+        let reserved = store.reserved_workspace_ids().unwrap();
+        assert!(reserved.contains("notes"));
+        assert_eq!(store.clear_workspace_bindings("notes").unwrap(), 1);
+        assert!(
+            store
+                .get_session(&session.id)
+                .unwrap()
+                .workspace_id
+                .is_none(),
+            "旧会话应回到默认沙箱"
+        );
+
+        // 快照索引同样按 root_id 清理（其它 root 的行不动）
+        for (id, root) in [("snap-notes", "notes"), ("snap-default", "default")] {
+            store
+                .record_snapshot(&SnapshotRow {
+                    id: id.to_string(),
+                    session_id: session.id.clone(),
+                    stream_id: "stream-1".to_string(),
+                    root_id: root.to_string(),
+                    rel_path: "a.txt".to_string(),
+                    backup_name: format!("{id}.bak"),
+                    bytes: 1,
+                    created_at: "2026-01-01T00:00:00+00:00".to_string(),
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            store.dangling_snapshot_roots(&only_default).unwrap(),
+            vec!["notes".to_string()]
+        );
+        let taken = store.take_snapshots_for_root("notes").unwrap();
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].root_id, "notes");
+        let left = store.list_snapshots("stream-1").unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].root_id, "default");
+        // 退役记录即使不再被会话/快照引用也保留
+        let reserved = store.reserved_workspace_ids().unwrap();
+        assert!(reserved.contains("notes"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// 会话级模型偏好必须能穿过数据库往返，且**所有**读取路径都带上它

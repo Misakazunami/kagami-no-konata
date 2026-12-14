@@ -220,7 +220,7 @@ interface ChatState {
    * 主窗口收到自己那轮的 `session-updated` 时调用（那次广播在本轮落库之后发出，
    * 因此 id 一定已经存在）。别的窗口仍走整表回读。
    */
-  adoptLocalMessageIds: (payload: SessionUpdatedData) => void;
+  adoptLocalMessageIds: (payload: SessionUpdatedData) => boolean;
   /** 预览"回退到某条消息"的影响范围（只读，确认弹窗用） */
   previewRewind: (messageId: string, inclusive?: boolean) => Promise<RewindPreviewView>;
   /** 回退：删除该条及其之后的全部消息；可选一并撤销这些轮次的文件改动 */
@@ -375,24 +375,12 @@ const bindPlanEvents = (set: (partial: Partial<ChatState>) => void, get: () => C
 };
 
 /**
- * 最近一次由**本窗口**发起的 stream_id
- *
- * `session-updated` 是全局广播：主窗口收到自己发起的那一轮时不需要回读
- * （本地消息已带统计与模型标签，回读只会闪烁）。store 之外用模块变量记录，
- * 避免为一个只读比较项引入可订阅的状态。
- */
-let lastLocalStreamId: string | null = null;
-
-/**
  * `switchSession` 的请求序号
  *
  * 快速连点两个会话时，`get_messages` 的响应顺序不保证与点击顺序一致；
  * 没有序号校验的话，慢的那次返回会把界面拉回用户已经离开的会话。
  */
 let switchSessionSeq = 0;
-
-/** 本窗口最近发起的 stream_id（供 App 的事件监听判断"是不是自己"） */
-export const getLastLocalStreamId = (): string | null => lastLocalStreamId;
 
 type StoreSet = (
   partial: Partial<ChatState> | ((state: ChatState) => Partial<ChatState>)
@@ -443,7 +431,6 @@ async function startGeneration(
   if (isStreaming) return;
 
   const streamId = crypto.randomUUID();
-  lastLocalStreamId = streamId;
   const isCurrentStream = () => get().activeStreamId === streamId;
 
   /*
@@ -486,8 +473,8 @@ async function startGeneration(
 
   // ── 乐观状态：先把界面改成"这一轮结束后应有的样子" ──
   let optimisticUserId: string | undefined;
-  markBackground();
   if (mode.kind === "send") {
+    markBackground();
     const userMsg: Message = {
       id: crypto.randomUUID(),
       role: "user",
@@ -529,6 +516,9 @@ async function startGeneration(
     }
     const toolsByMessage = { ...state.toolsByMessage };
     for (const message of removed) delete toolsByMessage[message.id];
+    // 校验通过后才登记后台生成标记：target 不存在等提前 return 的路径
+    // 不能在 backgroundStreams 里留下一个永远不会结束的幽灵流。
+    markBackground();
     set({
       messages,
       toolsByMessage,
@@ -573,6 +563,24 @@ async function startGeneration(
     );
     unlisteners.push(unlistenStats);
 
+    /*
+     * 累积思考内容：StreamingText 只在流式期间自己在本地显示，
+     * 流结束后它会卸载。若 store 不保留，`stream-end` 落位的气泡里
+     * 没有 thinking 字段，思考过程会在回答完成的瞬间消失，直到重新回读会话
+     * 才从数据库补回来（界面表现为"思考过程闪一下就没了"）。
+     */
+    let thinkingBuffer = "";
+    const unlistenThinking = await listen<StreamEventData>(
+      STREAM_EVENT.thinking,
+      (event) => {
+        // 该 buffer 只属于闭包中的 stream，不直接改 UI；后台会话也要收全，
+        // 否则 session-updated 可能认领本地消息 ID 后跳过回读，思考文本永远不完整。
+        if (!isOurStream(event.payload)) return;
+        thinkingBuffer += event.payload.data;
+      }
+    );
+    unlisteners.push(unlistenThinking);
+
     const unlistenEnd = await listen<StreamEventData>(
       STREAM_EVENT.end,
       (event) => {
@@ -596,6 +604,7 @@ async function startGeneration(
           token_count: pendingStats.token_count,
           thinking_ms: pendingStats.thinking_ms,
           model: pendingStats.model,
+          thinking: thinkingBuffer || undefined,
         };
         // 记下这轮本地 id：session-updated 到达时换成数据库 id（重试/编辑/回退依赖）
         // 防御性清理：正常每轮都会被 adopt 删除，异常路径（如中途换会话）可能残留
@@ -778,7 +787,10 @@ async function startGeneration(
       const unlistenApprovalRequest = await listen<ToolApprovalRequestData>(
         TOOL_EVENT.approvalRequest,
         (event) => {
-          if (!isCurrentGeneration(event.payload)) return;
+          // 审批请求按本窗口的 stream 受理，不要求仍停在发起会话：
+          // 用户切到别的会话后，后端仍在等这次审批；若事件被丢弃，
+          // 工具会一直挂到超时并被自动拒绝。
+          if (!isOurStream(event.payload)) return;
           set({ pendingApproval: event.payload });
         }
       );
@@ -787,7 +799,7 @@ async function startGeneration(
       const unlistenApprovalResolved = await listen<ToolApprovalResolvedData>(
         TOOL_EVENT.approvalResolved,
         (event) => {
-          if (!isCurrentGeneration(event.payload)) return;
+          if (!isOurStream(event.payload)) return;
           const current = get().pendingApproval;
           // 只关闭同一个审批：避免迟到的旧事件误关新弹窗
           if (!current || current.approval_id === event.payload.approval_id) {
@@ -966,7 +978,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const messages = await invoke<Message[]>("get_messages", {
         sessionId: session.id,
       });
-      set({ currentSessionId: session.id, messages });
+      set({ currentSessionId: session.id, messages, errorMessage: null });
       // 历史工具记录按会话惰性加载：失败也不影响正常对话
       void get().loadToolInvocations(session.id);
       bindPlanEvents(set, get);
@@ -1222,12 +1234,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
    */
   adoptLocalMessageIds: (payload) => {
     const turn = localTurnIds.get(payload.stream_id);
-    if (!turn) return;
+    if (!turn) return false;
     localTurnIds.delete(payload.stream_id);
     const dbUserId = payload.user_message_id ?? null;
     const dbAssistantId = payload.message_id ?? null;
-    if (!dbUserId && !dbAssistantId) return;
+    if (!dbUserId && !dbAssistantId) return false;
 
+    let adopted = false;
     set((state) => {
       let changed = false;
       const messages = state.messages.map((message) => {
@@ -1251,8 +1264,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
           changed = true;
         }
       }
+      adopted = changed;
       return changed ? { messages, toolsByMessage } : {};
     });
+    return adopted;
   },
 
   /** 预览"回退到某条消息"的影响范围（只读，不写库） */
@@ -1396,6 +1411,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
         if (list) list.push(row);
         else grouped[row.message_id] = [row];
       }
+      // 异步回读期间可能已经切换会话：晚到的旧会话记录不能覆盖当前会话
+      if (get().currentSessionId !== sessionId) return;
       set({ toolsByMessage: grouped });
     } catch (e) {
       // 拿不到工具记录不应影响正常对话：只记录，不弹全局错误

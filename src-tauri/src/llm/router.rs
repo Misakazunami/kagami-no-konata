@@ -188,6 +188,15 @@ impl ModelPlan {
     }
 }
 
+/// The shared memory store currently has no embedding-space identifier.
+/// Keep embedding on the global active provider, independent of per-session chat
+/// routing or Plan/Work changes. Changing this global embedding model still
+/// requires rebuilding historical vectors; equal dimensions do not imply that
+/// vectors from different models are comparable.
+pub fn embedding_provider(cfg: &AppConfig) -> &LlmProvider {
+    cfg.llm.active_provider()
+}
+
 /// 按模型能力过滤后的单轮覆盖
 ///
 /// **只有判定支持深度思考的模型才会收到 `enable_thinking`**：严格端点会对
@@ -364,8 +373,10 @@ mod tests {
         let mut cfg = AppConfig::default();
         let mut a = LlmProvider::new("A", "https://a.example/v1", "sk-a");
         a.model = "a-model".to_string();
+        a.embedding_model = "embed-a".to_string();
         let mut b = LlmProvider::new("B", "https://b.example/v1", "sk-b");
         b.model = "b-model".to_string();
+        b.embedding_model = "embed-b".to_string();
         let (a_id, b_id) = (a.id.clone(), b.id.clone());
         cfg.llm = LlmConfig {
             providers: vec![a, b],
@@ -392,6 +403,34 @@ mod tests {
         assert_eq!(plan.main_provider().id, b_id);
         // 手动模式下子代理与主轮次同模型（不引入用户没选的模型）
         assert!(plan.sub_backends().is_empty());
+    }
+
+    /// Chat model routing must not mix embedding spaces in the shared memory DB.
+    #[test]
+    fn embedding_provider_stays_global_across_session_model_plans() {
+        let (mut cfg, a_id, b_id) = config_with_providers();
+        let manual = resolve(
+            &cfg,
+            Some(&SessionModelPref::manual(b_id.clone(), "b-chat")),
+            "chat",
+            "plan",
+        );
+        assert_eq!(manual.main_provider().id, b_id);
+        assert_eq!(embedding_provider(&cfg).id, a_id);
+        assert_eq!(embedding_provider(&cfg).embedding_model, "embed-a");
+
+        cfg.models.main = Some(ModelRef::new(a_id.clone(), "a-big"));
+        cfg.models.subs = vec![ModelRef::new(b_id.clone(), "b-fast")];
+        let work = resolve(&cfg, Some(&SessionModelPref::auto()), "task", "work");
+        assert_eq!(work.main_provider().embedding_model, "embed-a");
+        assert_eq!(embedding_provider(&cfg).embedding_model, "embed-a");
+        let plan = resolve(&cfg, Some(&SessionModelPref::auto()), "task", "plan");
+        assert_eq!(
+            plan.main_provider().embedding_model,
+            "embed-b",
+            "Plan 模式的聊天主模型是子模型"
+        );
+        assert_eq!(embedding_provider(&cfg).embedding_model, "embed-a");
     }
 
     #[test]

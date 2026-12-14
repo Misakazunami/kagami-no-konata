@@ -1,6 +1,7 @@
 # 依赖与包管理器
 node_modules/
 .pnpm-store/
+.npm/
 
 # 前端构建产物与缓存
 dist/
@@ -15,6 +16,7 @@ coverage/
 src-tauri/target/
 src-tauri/gen/schemas/
 src-tauri/vendor/**/target/
+/target/
 **/*.rs.bk
 *.profraw
 *.profdata
@@ -30,6 +32,12 @@ lcov.info
 *.exe
 *.msi
 *.dmg
+*.msix
+*.msixbundle
+*.pkg
+*.AppImage.tar.gz
+*.appimage.tar.gz
+*.app.tar.gz
 
 # 第三方参考项目（不参与本项目构建）
 tauri-live2d-main/
@@ -51,11 +59,33 @@ lerna-debug.log*
 *.db-shm
 *.sqlite
 *.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
+
+# 应用运行数据（仅根目录；不要忽略源代码中的同名模块/迁移）
+/config.json
+/config.json.corrupt.*
+/workspace/
+/snapshots/
+/.legacy-data-migrated
+/backups/
 
 # 环境变量与密钥（示例文件可提交）
 .env
 .env.*
 !.env.example
+!.env.*.example
+*.key
+*.p12
+*.pfx
+id_rsa
+id_ed25519
+/.cargo/credentials
+/.cargo/credentials.toml
+
+# 保留锁文件与 vendor 源码；不要使用 *.lock 或 src-tauri/vendor/ 通配忽略
 
 # 本地开发文档与 AI 辅助配置（不随仓库发布）
 .claude/settings.local.json

@@ -36,14 +36,31 @@ pub fn type_text(text: &str) -> Result<()> {
 pub fn key_combo(keys: &[KeyToken]) -> Result<()> {
     let (main, modifiers) = keys.split_last().ok_or_else(|| anyhow!("组合键不能为空"))?;
     let mut enigo = open()?;
+    let mut pressed: Vec<KeyToken> = Vec::new();
+    let mut result: Result<()> = Ok(());
     for key in modifiers {
-        enigo.key(map_key(*key), Direction::Press)?;
+        match enigo.key(map_key(*key), Direction::Press) {
+            Ok(()) => pressed.push(*key),
+            Err(err) => {
+                result = Err(err.into());
+                break;
+            }
+        }
     }
-    enigo.key(map_key(*main), Direction::Click)?;
-    for key in modifiers.iter().rev() {
-        enigo.key(map_key(*key), Direction::Release)?;
+    if result.is_ok() {
+        if let Err(err) = enigo.key(map_key(*main), Direction::Click) {
+            result = Err(err.into());
+        }
     }
-    Ok(())
+    // 中途失败也必须释放已经按下的修饰键，否则 Ctrl/Alt/Shift 会卡在系统里
+    for key in pressed.iter().rev() {
+        if let Err(err) = enigo.key(map_key(*key), Direction::Release) {
+            if result.is_ok() {
+                result = Err(err.into());
+            }
+        }
+    }
+    result
 }
 
 fn map_button(button: MouseButton) -> Button {

@@ -156,6 +156,9 @@ export function FloatingWidget() {
           setBubbleContent(event.payload.data);
           setIsStreaming(false);
           isStreamingRef.current = false;
+          // 流已经结束，可以立刻输入下一条；send_message 的 Promise 还会等待
+          // 标题/记忆提取等后台步骤，不能让输入框继续禁用那么久。
+          setIsSending(false);
           setShowBubble(true);
           // 回复完毕后自动隐藏气泡
           if (!inputFocusedRef.current) {
@@ -167,6 +170,7 @@ export function FloatingWidget() {
           activeStreamIdRef.current = null;
           setIsStreaming(false);
           isStreamingRef.current = false;
+          setIsSending(false);
           setBubbleContent(event.payload.message ?? "生成失败了…");
           setShowBubble(true);
           if (!inputFocusedRef.current) {
@@ -228,7 +232,11 @@ export function FloatingWidget() {
       setShowBubble(true);
       if (!inputFocusedRef.current) startAutoHide();
     } finally {
-      setIsSending(false);
+      // 期间可能已经发出新的一条（activeStreamIdRef 已指向新流）：
+      // 旧命令收尾时不能把新一条的发送禁用状态清掉。
+      if (activeStreamIdRef.current === null || activeStreamIdRef.current === streamId) {
+        setIsSending(false);
+      }
     }
   };
 

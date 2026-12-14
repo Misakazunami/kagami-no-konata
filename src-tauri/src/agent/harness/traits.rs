@@ -257,7 +257,7 @@ pub struct ToolServices {
     pub screenshot_max_dim: u32,
     /// 截图 JPEG 质量（40~100）
     pub screenshot_jpeg_quality: u8,
-    /// 当前活跃的 LLM 提供商（`search_memory` 需要 embedding）
+    /// 本轮用于 embedding 的提供商（跟随会话级模型选择；`search_memory` / `save_memory` 使用）
     pub llm_provider: Option<LlmProvider>,
     pub memory: Option<Arc<Mutex<MemoryStore>>>,
     pub personas: Option<Arc<RwLock<PersonaEngine>>>,

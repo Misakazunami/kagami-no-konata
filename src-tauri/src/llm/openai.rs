@@ -325,7 +325,13 @@ impl SseState {
             &mut self.tag_carry,
             &mut self.pending,
         ) {
-            Ok(true) => self.finished = true,
+            Ok(true) => {
+                // `[DONE]` 也意味着流结束：和 EOF 一样先把可能被分片切断的
+                // 标签前缀按当前状态吐出。否则正文以 `<` / `<thi` 结尾时，
+                // 尾部的字符会被永久吞掉。
+                self.flush_tag_carry();
+                self.finished = true;
+            }
             Ok(false) => {}
             // 首个错误胜出：后续事件通常只是同一故障的重复
             Err(message) => {
@@ -858,6 +864,38 @@ mod tests {
         assert!(done);
     }
 
+    /// `[DONE]` 也是流的结束：暂存的标签前缀必须在此时吐出，不能只等 socket EOF
+    #[test]
+    fn done_marker_flushes_carried_tag_prefix() {
+        let mut state = SseState::default();
+        state.handle_event(r#"data: {"choices":[{"delta":{"content":"<thi"}}]}"#);
+        assert!(state.pending.is_empty(), "标签前缀应先暂存");
+        state.handle_event("data: [DONE]\n\n");
+        assert!(state.finished);
+        let chunks: Vec<StreamChunk> = state.pending.into_iter().collect();
+        assert!(
+            matches!(chunks.as_slice(), [StreamChunk::Content(text)] if text == "<thi"),
+            "{chunks:?}"
+        );
+    }
+
+    /// 结束帧只带 finish_reason、没有 delta（或 delta 为 null）时必须照常解析
+    #[test]
+    fn finish_chunk_without_delta_is_parsed() {
+        for payload in [
+            r#"{"choices":[{"finish_reason":"length"}]}"#,
+            r#"{"choices":[{"delta":null,"finish_reason":"length"}]}"#,
+        ] {
+            let mut state = SseState::default();
+            state.handle_event(payload);
+            let chunks: Vec<StreamChunk> = state.pending.into_iter().collect();
+            assert!(
+                matches!(chunks.as_slice(), [StreamChunk::Finish(reason)] if reason == "length"),
+                "{payload} => {chunks:?}"
+            );
+        }
+    }
+
     #[test]
     fn ignores_malformed_json_without_panicking() {
         let (chunks, done) = parse(&["{not json", r#"{"choices":[]}"#]);
@@ -910,7 +948,8 @@ mod tests {
             model: "test-model".to_string(),
             messages: vec![crate::llm::types::LlmMessage::user("hi")],
             max_tokens: None,
-            temperature: 0.0,
+            max_completion_tokens: None,
+            temperature: Some(0.0),
             stream: true,
             enable_thinking: None,
             tools: None,

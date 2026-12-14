@@ -1,13 +1,23 @@
 # Kagami no Konata — Agent 交接文档
 
-> 快照时间：2026-12-14
+> 更新日期：2026-12-15
 > 仓库：`git@github.com:Misakazunami/kagami-no-konata.git`
-> 分支：`main`，与 `origin/main` 同步
-> HEAD：`47f5897`（`docs: 在项目结构中补充 vendor 补丁说明`）
-> 工作区：干净，无未提交改动
-> 代码验证基线：`3fc4578` 的 CI run 15 全部通过；其后的提交只改文档 / `.gitignore`，未改变构建逻辑。
+> 分支：`main`
+> 历史交接基线：`1c77d9e`；当前提交与远程同步状态请执行 `git log -5 --oneline`、`git status -sb` 确认，不在本文硬编码。
+> 下文 P0–P3.4 与 CI run 15 记录属于历史基线，不代表本轮代码已通过新的远程 CI。
 
 本文是给“换到另一台电脑后接手项目的 agent”看的压缩上下文。用户文档请看 [`docs/linux.md`](linux.md) 和 [`README.md`](../README.md)；本文记录实现状态、约束、代码地图、验证缺口和下一步。
+
+## 本轮更新摘要（2026-12-15）
+
+- 完善直接网页读取：无需搜索服务，支持正文/标题/候选链接提取、字符分页、编码声明和有界响应读取；无 JavaScript、登录态或内置浏览器。
+- 安全审查覆盖命令参数、管道输出、目录复制符号链接、工作区引用与快照清理；这些是应用级校验，不是操作系统进程沙箱，构建脚本与桌面操作仍有风险。
+- 新增数据库迁移 `016_workspace_tombstones.sql`，避免移除的工作区 ID 指向后续新增目录；删除工作区会清理相关会话绑定和回滚记录，不删除工作区原文件。
+- 修复指定提供商模型切换、人设热重载、记忆导入事务/向量一致性及部分前端生命周期问题。
+- README 中英文重新组织，忽略规则同步运行数据、凭据与构建产物；锁文件、迁移、vendor 源码仍应提交。
+- 本机 Windows 回归基线：`cargo test --locked --lib` 为 485 通过、1 忽略（真实数据库用例），前端构建/格式检查通过；后续审查修复后的最终测试数以提交说明为准。Linux/Wayland 实机验证仍未补齐，不能借本机测试声称跨平台完整验证。
+
+---
 
 ---
 
@@ -32,7 +42,7 @@ P0–P3.4 代码已完成并在 CI 通过，但 P3.1–P3.4 还没有在真实 W
 
 Kagami no Konata 是一个本地优先的桌面 AI 伙伴：React 前端负责聊天、人设、记忆、设置和 Live2D 悬浮窗；Rust/Tauri 后端负责 LLM 代理、工具调用、记忆存储、桌面控制和平台适配。
 
-当前 README 口径：共 26 个工具；项目结构统计约 43 个 TypeScript 文件 / 1.1 万行、76 个 Rust 文件 / 3.1 万行（以仓库实时统计为准）。
+工具以 `tools::builtin_registry` 注册结果为准；不要依赖历史源文件数或行数判断当前功能。
 
 Linux 适配的目标不是“所有桌面环境完全等价”，而是：
 
@@ -326,7 +336,7 @@ sudo apt-get install -y \
 - `rpm`：只构建 `.rpm` 时需要；
 - layer-shell 运行库不参与编译，运行时需要时安装：Debian/Ubuntu `libgtk-layer-shell0`，Fedora `gtk-layer-shell`，Arch `gtk-layer-shell`。
 
-还需要 Node.js 20.19+ / 22.12+（推荐 22 LTS）、pnpm、Rust 1.87+。
+还需要 Node.js 22.12+（CI 使用 22）、pnpm 12、Rust stable（与 CI 一致）。
 
 ### 8.2 命令
 
@@ -382,7 +392,7 @@ pnpm tauri:build:windows
   - `cargo check` / `cargo clippy`；
   - NSIS 打包并上传。
 
-**当前 CI 结论：** 代码基线 `3fc4578` 的 run 15 全绿。之后的 `d1013fb`、`867c5f4`、`47f5897` 只改文档 / 忽略规则；如果你在 Actions 里看到这些提交的 run，理论上应与 `3fc4578` 等价，但以实际 run 为准。
+**历史 CI 记录：** 代码基线 `3fc4578` 的 run 15 全绿。之后的 `d1013fb`、`867c5f4`、`47f5897`、`1c77d9e` 仅改文档 / 忽略规则。本轮提交包含代码与迁移变更，必须重新观察对应提交的 Actions，不能沿用旧 CI 结论。
 
 ---
 
@@ -430,7 +440,7 @@ pnpm tauri:build:windows
 2. **安装工具链**
    - Node.js 22 LTS；
    - pnpm 12（仓库 CI 使用 pnpm 12）；
-   - Rust stable 1.87+；
+   - Rust stable（与 CI 一致，不在此声明最低版本）；
    - 按 8.1 安装 Linux 构建依赖；
    - 如需 layer-shell 实机测试，安装 `libgtk-layer-shell0`。
 
@@ -534,7 +544,7 @@ pnpm tauri:build:windows
 
 ### P2：文档与工程收尾
 
-- [ ] 统一 `docs/linux.md` 中“运行时 opt-in / feature gate”的表述。当前实现没有实际 Cargo feature，只有环境变量 + 运行时探测；要么改文档，要么在明确收益下引入 feature gate（但不能破坏默认构建）。
+- [x] 统一 `docs/linux.md` 中“运行时 opt-in / feature gate”的表述：已统一为环境变量 + 运行时探测口径，不引入 Cargo feature。
 - [ ] 把真实测试结果补进 `docs/linux.md` 支持矩阵。
 - [ ] 上游 `screenshots` 修复后，评估删除 `vendor/screenshots` 与 `[patch.crates-io]`。
 - [ ] 如确认 GNOME 永远不支持 layer-shell，考虑在设置页更醒目地提示“请用 X11 或 wlroots 系”。
@@ -567,6 +577,7 @@ pnpm tauri:build:windows
 ## 13. 最近提交（用于定位上下文）
 
 ```text
+1c77d9e docs: 添加换机 agent 交接文档
 47f5897 docs: 在项目结构中补充 vendor 补丁说明
 867c5f4 docs: 同步 README 与 .gitignore 到 P3.3/P3.4
 d1013fb docs: 说明 EIS 键盘输入受 xkb keymap 限制
